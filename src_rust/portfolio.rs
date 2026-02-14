@@ -1,6 +1,12 @@
 use std::io;
 use std::path::Path;
 
+use rand::rngs::StdRng;
+use rand::SeedableRng;
+use rand_distr::{Distribution, Normal};
+
+// ── Core types ────────────────────────────────────────────────────
+
 pub struct PortfolioInstance {
     pub n: usize,
     pub n_select: usize,
@@ -21,6 +27,49 @@ pub struct IsingProblem {
     pub h: Vec<f64>, // N
     pub n: usize,
 }
+
+// ── Penalty scaling & normalization ──────────────────────────────
+
+#[derive(Clone, Copy, Debug)]
+pub enum PenaltyScaling {
+    None,
+    Linear,
+    Sqrt,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum NormalizationMode {
+    Joint,
+    Separate { h_balance: f64 },
+}
+
+pub struct SolveConfig {
+    pub penalty_scaling: PenaltyScaling,
+    pub normalization: NormalizationMode,
+    pub c2_override: Option<f64>,
+    pub c3_override: Option<f64>,
+}
+
+impl Default for SolveConfig {
+    fn default() -> Self {
+        SolveConfig {
+            penalty_scaling: PenaltyScaling::None,
+            normalization: NormalizationMode::Joint,
+            c2_override: None,
+            c3_override: None,
+        }
+    }
+}
+
+pub struct IsingDiagnostics {
+    pub h_max: f64,
+    pub j_max: f64,
+    pub h_j_ratio: f64,
+    pub c2_eff: f64,
+    pub c3_eff: f64,
+}
+
+// ── PortfolioInstance ────────────────────────────────────────────
 
 impl PortfolioInstance {
     /// Parse a Gset-style portfolio benchmark file.
@@ -70,6 +119,78 @@ impl PortfolioInstance {
         Ok(PortfolioInstance { n, n_select, delta_p, sigma, c1, c2, c3 })
     }
 
+    /// Generate a synthetic portfolio instance with deterministic RNG.
+    /// Uses normal(0, 0.03) for delta_p and a random factor model for sigma.
+    pub fn generate(n: usize, n_select: usize, seed: u64, c1: f64, c2: f64, c3: f64) -> Self {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let normal = Normal::new(0.0, 0.03).unwrap();
+
+        let delta_p: Vec<f64> = (0..n).map(|_| normal.sample(&mut rng)).collect();
+
+        // Correlation matrix via random factor model
+        let n_factors = n.min(5);
+        let factor_normal = Normal::new(0.0, 1.0).unwrap();
+        let factors: Vec<f64> = (0..n * n_factors)
+            .map(|_| factor_normal.sample(&mut rng))
+            .collect();
+
+        // raw_corr = factors @ factors.T
+        let mut raw_corr = vec![0.0f64; n * n];
+        for i in 0..n {
+            for j in 0..n {
+                let mut sum = 0.0;
+                for k in 0..n_factors {
+                    sum += factors[i * n_factors + k] * factors[j * n_factors + k];
+                }
+                raw_corr[i * n + j] = sum;
+            }
+        }
+
+        // Normalize to [0, 1]
+        let rmin = raw_corr.iter().cloned().fold(f64::INFINITY, f64::min);
+        let rmax = raw_corr.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let mut sigma = if rmax > rmin {
+            raw_corr.iter().map(|v| (v - rmin) / (rmax - rmin)).collect()
+        } else {
+            vec![0.0; n * n]
+        };
+        for i in 0..n {
+            sigma[i * n + i] = 0.0;
+        }
+
+        PortfolioInstance { n, n_select, delta_p, sigma, c1, c2, c3 }
+    }
+
+    /// Write instance to Gset-style text file.
+    pub fn write_to_file(&self, path: &Path) -> io::Result<()> {
+        use std::io::Write;
+        let mut f = std::fs::File::create(path)?;
+
+        let mut m = 0usize;
+        for i in 0..self.n {
+            for j in (i + 1)..self.n {
+                if self.sigma[i * self.n + j] != 0.0 { m += 1; }
+            }
+        }
+
+        writeln!(f, "{} {} {}", self.n, self.n_select, m)?;
+        writeln!(f, "{} {} {}", self.c1, self.c2, self.c3)?;
+        for i in 0..self.n {
+            writeln!(f, "{} {:.10}", i + 1, self.delta_p[i])?;
+        }
+        for i in 0..self.n {
+            for j in (i + 1)..self.n {
+                let w = self.sigma[i * self.n + j];
+                if w != 0.0 {
+                    writeln!(f, "{} {} {:.10}", i + 1, j + 1, w)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // ── QUBO construction ────────────────────────────────────────
+
     /// Build the full QUBO matrix Q (flat N×N).
     /// Q = Q_cost + Q_card + Q_delta
     pub fn build_qubo(&self) -> Vec<f64> {
@@ -83,13 +204,11 @@ impl PortfolioInstance {
             for j in 0..n {
                 let idx = i * n + j;
                 if i == j {
-                    // Q_cost diagonal + Q_card diagonal + Q_delta diagonal
                     let g_i = signum(self.delta_p[i]);
                     q[idx] = -c1 * self.delta_p[i].abs()
                            + c2 * (1.0 - 2.0 * ns as f64)
                            + c3 * g_i * g_i;
                 } else {
-                    // Q_cost off-diag + Q_card off-diag + Q_delta off-diag
                     let g_i = signum(self.delta_p[i]);
                     let g_j = signum(self.delta_p[j]);
                     q[idx] = self.sigma[idx]
@@ -101,6 +220,71 @@ impl PortfolioInstance {
 
         q
     }
+
+    /// Compute effective c2/c3 after penalty scaling and overrides.
+    pub fn effective_penalties(&self, config: &SolveConfig) -> (f64, f64) {
+        let c2_base = config.c2_override.unwrap_or(self.c2);
+        let c3_base = config.c3_override.unwrap_or(self.c3);
+
+        match config.penalty_scaling {
+            PenaltyScaling::None => (c2_base, c3_base),
+            PenaltyScaling::Linear => {
+                let ratio = (2.0 * self.n_select as f64) / self.n as f64;
+                (c2_base * ratio, c3_base * ratio)
+            }
+            PenaltyScaling::Sqrt => {
+                let ratio = (2.0 * self.n_select as f64) / self.n as f64;
+                (c2_base * ratio.sqrt(), c3_base * ratio.sqrt())
+            }
+        }
+    }
+
+    /// Build QUBO with a SolveConfig (penalty scaling + c2/c3 overrides).
+    pub fn build_qubo_with_config(&self, config: &SolveConfig) -> Vec<f64> {
+        let n = self.n;
+        let ns = self.n_select;
+        let c1 = self.c1;
+        let (c2, c3) = self.effective_penalties(config);
+
+        let mut q = vec![0.0f64; n * n];
+
+        for i in 0..n {
+            for j in 0..n {
+                let idx = i * n + j;
+                if i == j {
+                    let g_i = signum(self.delta_p[i]);
+                    q[idx] = -c1 * self.delta_p[i].abs()
+                           + c2 * (1.0 - 2.0 * ns as f64)
+                           + c3 * g_i * g_i;
+                } else {
+                    let g_i = signum(self.delta_p[i]);
+                    let g_j = signum(self.delta_p[j]);
+                    q[idx] = self.sigma[idx]
+                           + c2
+                           + c3 * g_i * g_j;
+                }
+            }
+        }
+
+        q
+    }
+
+    /// Evaluate QUBO energy with a specific config.
+    pub fn evaluate_qubo_with_config(&self, binary: &[u8], config: &SolveConfig) -> f64 {
+        let n = self.n;
+        let q = self.build_qubo_with_config(config);
+        let mut energy = 0.0;
+        for i in 0..n {
+            if binary[i] == 0 { continue; }
+            for j in 0..n {
+                if binary[j] == 0 { continue; }
+                energy += q[i * n + j];
+            }
+        }
+        energy
+    }
+
+    // ── Ising conversion ─────────────────────────────────────────
 
     /// Convert QUBO to Ising: J = -Q/2 (zero diag), h = row_sum(Q)/2
     pub fn to_ising(&self) -> IsingProblem {
@@ -118,7 +302,6 @@ impl PortfolioInstance {
                 if i != jj {
                     j[idx] = -q[idx] / 2.0;
                 }
-                // j[i*n+i] stays 0
             }
             h[i] = row_sum / 2.0;
         }
@@ -139,6 +322,54 @@ impl PortfolioInstance {
 
         ising
     }
+
+    /// Build Ising with config: penalty scaling + normalization + diagnostics.
+    pub fn to_ising_with_config(&self, config: &SolveConfig) -> (IsingProblem, IsingDiagnostics) {
+        let n = self.n;
+        let (c2_eff, c3_eff) = self.effective_penalties(config);
+
+        let q = self.build_qubo_with_config(config);
+
+        let mut j = vec![0.0f64; n * n];
+        let mut h = vec![0.0f64; n];
+
+        for i in 0..n {
+            let mut row_sum = 0.0;
+            for jj in 0..n {
+                let idx = i * n + jj;
+                row_sum += q[idx];
+                if i != jj {
+                    j[idx] = -q[idx] / 2.0;
+                }
+            }
+            h[i] = row_sum / 2.0;
+        }
+
+        // Diagnostics before normalization
+        let j_max = j.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
+        let h_max = h.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
+        let h_j_ratio = h_max / j_max.max(1e-10);
+
+        // Apply normalization
+        match config.normalization {
+            NormalizationMode::Joint => {
+                let scale = j_max.max(h_max).max(1e-10);
+                for v in j.iter_mut() { *v /= scale; }
+                for v in h.iter_mut() { *v /= scale; }
+            }
+            NormalizationMode::Separate { h_balance } => {
+                let j_scale = j_max.max(1e-10);
+                let h_scale = h_max.max(1e-10) * h_balance;
+                for v in j.iter_mut() { *v /= j_scale; }
+                for v in h.iter_mut() { *v /= h_scale; }
+            }
+        }
+
+        let diag = IsingDiagnostics { h_max, j_max, h_j_ratio, c2_eff, c3_eff };
+        (IsingProblem { j, h, n }, diag)
+    }
+
+    // ── Evaluation & feasibility ─────────────────────────────────
 
     /// Evaluate QUBO energy: E = b^T Q b (always f64).
     pub fn evaluate_qubo(&self, binary: &[u8]) -> f64 {
@@ -166,6 +397,8 @@ impl PortfolioInstance {
     }
 }
 
+// ── PortfolioSolution ────────────────────────────────────────────
+
 impl PortfolioSolution {
     pub fn from_file(path: &Path) -> io::Result<Self> {
         let text = std::fs::read_to_string(path)?;
@@ -186,6 +419,8 @@ impl PortfolioSolution {
         Ok(PortfolioSolution { binary, energy })
     }
 }
+
+// ── Utility functions ────────────────────────────────────────────
 
 /// Decode Ising spins to binary: b_i = (s_i + 1) / 2
 pub fn decode_spins_f64(spins: &[f64]) -> Vec<u8> {

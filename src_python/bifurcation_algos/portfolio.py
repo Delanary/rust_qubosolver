@@ -129,7 +129,8 @@ class PortfolioQUBO:
         Weight for delta-neutral constraint penalty.
     """
 
-    def __init__(self, delta_p, sigma, n_select, c1=1.0, c2=1.0, c3=1.0):
+    def __init__(self, delta_p, sigma, n_select, c1=1.0, c2=1.0, c3=1.0,
+                 penalty_scaling="none"):
         self.delta_p = np.asarray(delta_p, dtype=float).ravel()
         self.sigma = np.asarray(sigma, dtype=float)
         self.N = len(self.delta_p)
@@ -137,6 +138,22 @@ class PortfolioQUBO:
         self.c1 = float(c1)
         self.c2 = float(c2)
         self.c3 = float(c3)
+        self.penalty_scaling = penalty_scaling
+
+        # Compute effective penalty weights based on scaling mode.
+        # "linear" scaling keeps h_card bounded as N grows by reducing c2/c3
+        # proportionally to 2*Ns/N.
+        if penalty_scaling == "linear":
+            ratio = (2 * n_select) / self.N
+            self._c2_eff = self.c2 * ratio
+            self._c3_eff = self.c3 * ratio
+        elif penalty_scaling == "sqrt":
+            ratio = (2 * n_select) / self.N
+            self._c2_eff = self.c2 * np.sqrt(ratio)
+            self._c3_eff = self.c3 * np.sqrt(ratio)
+        else:
+            self._c2_eff = self.c2
+            self._c3_eff = self.c3
 
         if self.sigma.shape != (self.N, self.N):
             raise ValueError(f"sigma shape {self.sigma.shape} doesn't match N={self.N}")
@@ -161,13 +178,13 @@ class PortfolioQUBO:
 
         The day-varying part of Q consists of:
         - Q_cost off-diagonal: sigma_{i,j}
-        - Q_card: c2 * (sum(b) - Ns)^2
+        - Q_card: c2_eff * (sum(b) - Ns)^2
 
         Then converted to Ising via J = -Q/2, h = sum_j(Q_{ij})/2.
         """
         N = self.N
         Ns = self.n_select
-        c2 = self.c2
+        c2 = self._c2_eff
 
         # Cost: off-diagonal from sigma
         Q_day = self.sigma.copy()
@@ -202,13 +219,13 @@ class PortfolioQUBO:
 
         The tick-varying part of Q consists of:
         - Q_cost diagonal: -c1 * |delta_p_i|
-        - Q_delta: c3 * (sum(sgn(dp_i)*b_i))^2
+        - Q_delta: c3_eff * (sum(sgn(dp_i)*b_i))^2
 
         Then converted to Ising via J = -Q/2, h = sum_j(Q_{ij})/2.
         """
         N = self.N
         c1 = self.c1
-        c3 = self.c3
+        c3 = self._c3_eff
         dp = self.delta_p
 
         # Cost: diagonal term
@@ -267,7 +284,9 @@ class PortfolioQUBO:
         """
         N = self.N
         Ns = self.n_select
-        c1, c2, c3 = self.c1, self.c2, self.c3
+        c1 = self.c1
+        c2 = self._c2_eff
+        c3 = self._c3_eff
         dp = self.delta_p
 
         # Cost term (Eq. 3-4)
@@ -324,7 +343,8 @@ class PortfolioQUBO:
     # Solver integration
     # ------------------------------------------------------------------
 
-    def solve(self, solver_cls=None, **solver_kwargs):
+    def solve(self, solver_cls=None, normalization="joint", h_balance=1.0,
+              **solver_kwargs):
         """
         Build Ising problem and solve with Simulated Bifurcation.
 
@@ -332,6 +352,14 @@ class PortfolioQUBO:
         ----------
         solver_cls : class, optional
             BSB or DSB (default: BSB, as used in the paper).
+        normalization : str
+            "joint"    : scale = max(|J|_max, |h|_max)  (original behavior)
+            "separate" : J /= |J|_max, h /= (|h|_max * h_balance)
+                         This downweights h relative to J, helping the solver
+                         "see" the coupling at the cost of changing the landscape.
+        h_balance : float
+            Only used with normalization="separate". Higher values downweight h
+            more, making couplings more visible. Default 1.0 (equal scaling).
         **solver_kwargs
             Passed to solver constructor (n_iter, dt, seed, xi, etc.).
 
@@ -346,6 +374,7 @@ class PortfolioQUBO:
             'n_selected'  : int, actual number selected
             'is_feasible' : bool
             'feasibility' : dict with constraint details
+            'diagnostics' : dict with h/J ratio and solver info
         """
         if solver_cls is None:
             from .simulated_bifurcation import BSB
@@ -353,11 +382,20 @@ class PortfolioQUBO:
 
         J, h = self.get_ising()
 
-        # Normalize J and h so the SB dynamics are well-conditioned.
-        # Dividing both by the same factor preserves the ground state.
-        scale = max(np.abs(J).max(), np.abs(h).max(), 1e-10)
-        J_norm = J / scale
-        h_norm = h / scale
+        # Diagnostics (pre-normalization)
+        J_max = float(np.abs(J).max()) if J.size > 0 else 0.0
+        h_max = float(np.abs(h).max()) if h.size > 0 else 0.0
+
+        # Normalize J and h for well-conditioned SB dynamics.
+        if normalization == "separate":
+            J_scale = max(J_max, 1e-10)
+            h_scale = max(h_max, 1e-10) * h_balance
+            J_norm = J / J_scale
+            h_norm = h / h_scale
+        else:  # "joint"
+            scale = max(J_max, h_max, 1e-10)
+            J_norm = J / scale
+            h_norm = h / scale
 
         J_sparse = csr_matrix(J_norm)
 
@@ -383,6 +421,17 @@ class PortfolioQUBO:
             "n_selected": int(binary.sum()),
             "is_feasible": feasibility["cardinality_ok"] and feasibility["delta_neutral_ok"],
             "feasibility": feasibility,
+            "diagnostics": {
+                "h_max": h_max,
+                "J_max": J_max,
+                "h_J_ratio": h_max / max(J_max, 1e-10),
+                "xi": float(solver.xi),
+                "normalization": normalization,
+                "h_balance": h_balance,
+                "penalty_scaling": self.penalty_scaling,
+                "c2_eff": self._c2_eff,
+                "c3_eff": self._c3_eff,
+            },
         }
 
     @staticmethod

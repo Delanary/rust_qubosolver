@@ -9,7 +9,9 @@ mod portfolio;
 #[path = "../sb_solver.rs"]
 mod sb_solver;
 
-use portfolio::{PortfolioInstance, PortfolioSolution};
+use portfolio::{
+    PortfolioInstance, PortfolioSolution, SolveConfig, PenaltyScaling, NormalizationMode,
+};
 use sb_solver::{Float, SBConfig, SBSolver, SBVariant, solve_multi_seed_parallel};
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
@@ -17,7 +19,9 @@ use std::path::Path;
 use std::time::Instant;
 
 const BENCH_DIR: &str = "benchmarks/portfolio";
-const ALL_INSTANCES: &[&str] = &["P4", "P8", "P20", "P64", "P128", "P256"];
+const ALL_INSTANCES: &[&str] = &["P4", "P8", "P20", "P64", "P128", "P256", "P512", "P1024"];
+const SCALED_INSTANCES: &[&str] = &["S16", "S32", "S64", "S128", "S256"];
+const SCALED_DIR: &str = "benchmarks/portfolio_scaled";
 const N_ITER: usize = 10000;
 const DT: f64 = 0.05;
 const SEED: u64 = 42;
@@ -26,6 +30,63 @@ const N_SEEDS: u64 = 10; // try multiple seeds, take best
 fn main() {
     println!("sb_bench — Simulated Bifurcation (Rust) on portfolio benchmarks");
     print_arch();
+    println!();
+
+    // ── Part 0: h/J ratio diagnostics ─────────────────────────────
+    println!("=== h/J Ratio Diagnostics ===");
+    println!("  (Pre-normalization. High ratio = h dwarfs J = solver can't see couplings)");
+    println!();
+    println!("  {:>6} {:>4} {:>3} {:>10} {:>10} {:>8}",
+             "Name", "N", "Ns", "h_max", "J_max", "h/J");
+    println!("  {}", "─".repeat(48));
+
+    for name in ALL_INSTANCES {
+        let inst = PortfolioInstance::from_file(&Path::new(BENCH_DIR).join(format!("{name}.txt"))).unwrap();
+        let ising = inst.to_ising();
+        let j_max = ising.j.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
+        let h_max = ising.h.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
+        let ratio = h_max / j_max.max(1e-10);
+        println!("  {:>6} {:>4} {:>3} {:>10.4} {:>10.4} {:>8.1}",
+                 name, inst.n, inst.n_select, h_max, j_max, ratio);
+    }
+
+    println!();
+    println!("  Scaled benchmarks (Ns=N/4, bounded h/J):");
+    println!("  {:>6} {:>4} {:>3} {:>10} {:>10} {:>8}",
+             "Name", "N", "Ns", "h_max", "J_max", "h/J");
+    println!("  {}", "─".repeat(48));
+
+    for name in SCALED_INSTANCES {
+        let path = Path::new(SCALED_DIR).join(format!("{name}.txt"));
+        if !path.exists() { continue; }
+        let inst = PortfolioInstance::from_file(&path).unwrap();
+        let ising = inst.to_ising();
+        let j_max = ising.j.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
+        let h_max = ising.h.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
+        let ratio = h_max / j_max.max(1e-10);
+        println!("  {:>6} {:>4} {:>3} {:>10.4} {:>10.4} {:>8.1}",
+                 name, inst.n, inst.n_select, h_max, j_max, ratio);
+    }
+
+    // Show effect of linear penalty scaling on P-series
+    println!();
+    println!("  P-series with linear penalty scaling:");
+    println!("  {:>6} {:>4} {:>3} {:>10} {:>10} {:>8} {:>8} {:>8}",
+             "Name", "N", "Ns", "h_max", "J_max", "h/J", "c2_eff", "c3_eff");
+    println!("  {}", "─".repeat(66));
+
+    for name in ALL_INSTANCES {
+        let inst = PortfolioInstance::from_file(&Path::new(BENCH_DIR).join(format!("{name}.txt"))).unwrap();
+        let config = SolveConfig {
+            penalty_scaling: PenaltyScaling::Linear,
+            normalization: NormalizationMode::Joint,
+            ..Default::default()
+        };
+        let (_ising, diag) = inst.to_ising_with_config(&config);
+        println!("  {:>6} {:>4} {:>3} {:>10.4} {:>10.4} {:>8.1} {:>8.4} {:>8.4}",
+                 name, inst.n, inst.n_select, diag.h_max, diag.j_max, diag.h_j_ratio,
+                 diag.c2_eff, diag.c3_eff);
+    }
     println!();
 
     // ── Part 1: Correctness verification ──────────────────────────
@@ -903,10 +964,11 @@ fn convergence_analysis() {
         let fpga_300 = FPGA_PRE_US + 300.0 * us_per_step + FPGA_POST_US;
 
         // CPU estimate: measure if we have an instance, else extrapolate
-        let cpu_300 = if n <= 256 {
+        let cpu_300 = if n <= 1024 {
             // Use real instances
             let name = match n {
-                4 => "P4", 8 => "P8", 20 => "P20", 64 => "P64", 128 => "P128", 256 => "P256",
+                4 => "P4", 8 => "P8", 20 => "P20", 64 => "P64",
+                128 => "P128", 256 => "P256", 512 => "P512", 1024 => "P1024",
                 _ => "P128",
             };
             let inst = PortfolioInstance::from_file(&bench_dir.join(format!("{name}.txt"))).unwrap();
@@ -949,6 +1011,94 @@ fn convergence_analysis() {
     println!("  Key insight: FPGA mat-vec cost grows as O(N^2/PE). For N>128 the FPGA");
     println!("  tiles across its 128 PEs, each tile adding a full N-cycle pass.");
     println!("  CPU also scales O(N^2) but with SIMD throughput advantage at large N.");
+    println!();
+
+    // ── G) Scaled benchmarks (S-series, Ns=N/4) ──────────────────
+    println!("  ── G) Scaled benchmarks: feasibility rate (S-series, Ns=N/4) ──");
+    println!("  These have bounded h/J ratio since (N - 2*Ns)/N = 0.5 regardless of N.");
+    println!();
+
+    let scaled_dir = Path::new(SCALED_DIR);
+    let s_iter_counts: &[usize] = &[300, 1000, 5000, 10000];
+
+    print!("  {:>6} {:>4} {:>3}", "Name", "N", "Ns");
+    for &ni in s_iter_counts {
+        print!(" {:>10}", format!("i={ni}"));
+    }
+    println!();
+    println!("  {}", "─".repeat(6 + 4 + 3 + s_iter_counts.len() * 11 + 2));
+
+    for name in SCALED_INSTANCES {
+        let path = scaled_dir.join(format!("{name}.txt"));
+        if !path.exists() { continue; }
+        let inst = PortfolioInstance::from_file(&path).unwrap();
+        let ising = inst.to_normalized_ising();
+
+        print!("  {:>6} {:>4} {:>3}", name, inst.n, inst.n_select);
+
+        for &n_iter in s_iter_counts {
+            let mut n_feasible = 0u64;
+
+            for seed in 0..n_seeds {
+                let config = SBConfig {
+                    variant: SBVariant::BSB, n_iter, dt: DT, seed, ..Default::default()
+                };
+                let mut solver: SBSolver<f32> = SBSolver::new(&ising.j, &ising.h, ising.n, config);
+                let result = solver.solve();
+                let binary = portfolio::decode_spins_f32(&result.spins);
+                let (card_ok, _, delta_ok, _) = inst.check_feasibility(&binary);
+                if card_ok && delta_ok { n_feasible += 1; }
+            }
+
+            let rate = n_feasible as f64 / n_seeds as f64;
+            print!(" {:>9.0}%", rate * 100.0);
+        }
+        println!();
+    }
+    println!();
+
+    // ── H) P-series with linear penalty scaling ──────────────────
+    println!("  ── H) P-series with linear penalty scaling: feasibility rate ──");
+    println!("  Penalty scaling reduces c2/c3 by 2*Ns/N, keeping h/J bounded.");
+    println!();
+
+    print!("  {:>6} {:>4}", "Name", "N");
+    for &ni in s_iter_counts {
+        print!(" {:>10}", format!("i={ni}"));
+    }
+    println!();
+    println!("  {}", "─".repeat(6 + 4 + s_iter_counts.len() * 11 + 2));
+
+    for name in ALL_INSTANCES {
+        let inst = PortfolioInstance::from_file(&bench_dir.join(format!("{name}.txt"))).unwrap();
+        let config = SolveConfig {
+            penalty_scaling: PenaltyScaling::Linear,
+            normalization: NormalizationMode::Joint,
+            ..Default::default()
+        };
+        let (ising, _diag) = inst.to_ising_with_config(&config);
+
+        print!("  {:>6} {:>4}", name, inst.n);
+
+        for &n_iter in s_iter_counts {
+            let mut n_feasible = 0u64;
+
+            for seed in 0..n_seeds {
+                let sb_config = SBConfig {
+                    variant: SBVariant::BSB, n_iter, dt: DT, seed, ..Default::default()
+                };
+                let mut solver: SBSolver<f32> = SBSolver::new(&ising.j, &ising.h, ising.n, sb_config);
+                let result = solver.solve();
+                let binary = portfolio::decode_spins_f32(&result.spins);
+                let (card_ok, _, delta_ok, _) = inst.check_feasibility(&binary);
+                if card_ok && delta_ok { n_feasible += 1; }
+            }
+
+            let rate = n_feasible as f64 / n_seeds as f64;
+            print!(" {:>9.0}%", rate * 100.0);
+        }
+        println!();
+    }
     println!();
 }
 

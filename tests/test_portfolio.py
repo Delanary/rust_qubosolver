@@ -508,5 +508,187 @@ class TestBruteForceOptimality:
             f"BSB energy {best_energy:.4f} too far from optimum {optimal_energy:.4f}"
 
 
+# ======================================================================
+# Test 11: Penalty scaling
+# ======================================================================
+
+class TestPenaltyScaling:
+    """Verify penalty_scaling parameter reduces h/J imbalance."""
+
+    def test_linear_scaling_reduces_h(self):
+        """With linear scaling, h_max should be much smaller than unscaled."""
+        N, Ns = 128, 4
+        rng = np.random.default_rng(42)
+        delta_p = rng.normal(0, 0.03, size=N)
+        sigma = np.abs(rng.normal(0, 0.1, size=(N, N)))
+        sigma = (sigma + sigma.T) / 2
+        np.fill_diagonal(sigma, 0.0)
+
+        qubo_none = PortfolioQUBO(delta_p, sigma, Ns, c2=2.0, c3=2.0, penalty_scaling="none")
+        qubo_lin = PortfolioQUBO(delta_p, sigma, Ns, c2=2.0, c3=2.0, penalty_scaling="linear")
+
+        _, h_none = qubo_none.get_ising()
+        _, h_lin = qubo_lin.get_ising()
+
+        # Linear scaling should reduce h by a factor of ~N/(2*Ns) = 16
+        ratio = np.abs(h_none).max() / max(np.abs(h_lin).max(), 1e-10)
+        assert ratio > 5, f"Expected significant h reduction, got ratio={ratio:.1f}"
+
+    def test_sqrt_scaling_intermediate(self):
+        """sqrt scaling should give h between none and linear."""
+        N, Ns = 64, 4
+        rng = np.random.default_rng(42)
+        delta_p = rng.normal(0, 0.03, size=N)
+        sigma = np.abs(rng.normal(0, 0.1, size=(N, N)))
+        sigma = (sigma + sigma.T) / 2
+        np.fill_diagonal(sigma, 0.0)
+
+        h_vals = {}
+        for ps in ["none", "sqrt", "linear"]:
+            qubo = PortfolioQUBO(delta_p, sigma, Ns, c2=2.0, c3=2.0, penalty_scaling=ps)
+            _, h = qubo.get_ising()
+            h_vals[ps] = np.abs(h).max()
+
+        assert h_vals["none"] > h_vals["sqrt"] > h_vals["linear"], \
+            f"Expected none > sqrt > linear, got {h_vals}"
+
+    def test_penalty_scaling_preserves_day_tick(self):
+        """Day + tick components should still equal full QUBO with scaling."""
+        N = 10
+        rng = np.random.default_rng(99)
+        delta_p = rng.normal(0, 0.05, size=N)
+        sigma = np.abs(rng.normal(0, 0.2, size=(N, N)))
+        sigma = (sigma + sigma.T) / 2
+        np.fill_diagonal(sigma, 0.0)
+
+        for ps in ["none", "linear", "sqrt"]:
+            qubo = PortfolioQUBO(delta_p, sigma, n_select=4, c1=1.0, c2=2.0, c3=3.0,
+                                 penalty_scaling=ps)
+            J_full, h_full = qubo.qubo_to_ising()
+            J_inc, h_inc = qubo.get_ising()
+            np.testing.assert_allclose(J_inc, J_full, rtol=1e-12,
+                                       err_msg=f"J mismatch for penalty_scaling={ps}")
+            np.testing.assert_allclose(h_inc, h_full, rtol=1e-12,
+                                       err_msg=f"h mismatch for penalty_scaling={ps}")
+
+    def test_default_penalty_scaling_is_none(self):
+        """Default penalty_scaling should be 'none' for backward compatibility."""
+        N = 4
+        delta_p = np.array([-0.02, 0.03, -0.01, 0.04])
+        sigma = np.zeros((N, N))
+        qubo = PortfolioQUBO(delta_p, sigma, n_select=2, c1=1.0, c2=2.0, c3=2.0)
+        assert qubo.penalty_scaling == "none"
+        assert qubo._c2_eff == 2.0
+        assert qubo._c3_eff == 2.0
+
+
+# ======================================================================
+# Test 12: Normalization modes
+# ======================================================================
+
+class TestNormalization:
+    """Verify different normalization modes in solve()."""
+
+    def test_solve_returns_diagnostics(self):
+        """solve() should include diagnostics dict."""
+        N = 8
+        rng = np.random.default_rng(42)
+        delta_p = rng.normal(0, 0.03, size=N)
+        sigma = np.abs(rng.normal(0, 0.1, size=(N, N)))
+        sigma = (sigma + sigma.T) / 2
+        np.fill_diagonal(sigma, 0.0)
+
+        qubo = PortfolioQUBO(delta_p, sigma, n_select=4, c1=1.0, c2=2.0, c3=2.0)
+        result = qubo.solve(solver_cls=BSB, n_iter=500, dt=0.05, seed=42)
+
+        assert "diagnostics" in result
+        diag = result["diagnostics"]
+        assert "h_max" in diag
+        assert "J_max" in diag
+        assert "h_J_ratio" in diag
+        assert "xi" in diag
+        assert diag["h_J_ratio"] > 0
+
+    def test_separate_normalization_runs(self):
+        """solve() with normalization='separate' should run without error."""
+        N = 8
+        rng = np.random.default_rng(42)
+        delta_p = rng.normal(0, 0.03, size=N)
+        sigma = np.abs(rng.normal(0, 0.1, size=(N, N)))
+        sigma = (sigma + sigma.T) / 2
+        np.fill_diagonal(sigma, 0.0)
+
+        qubo = PortfolioQUBO(delta_p, sigma, n_select=4, c1=1.0, c2=2.0, c3=2.0)
+
+        for hb in [1.0, 5.0, 10.0]:
+            result = qubo.solve(
+                solver_cls=BSB, normalization="separate", h_balance=hb,
+                n_iter=500, dt=0.05, seed=42,
+            )
+            assert result["diagnostics"]["normalization"] == "separate"
+            assert result["diagnostics"]["h_balance"] == hb
+
+    def test_normalization_modes_on_p64(self):
+        """Both normalization modes should run on P64 and produce valid results."""
+        inst_path = BENCH_DIR / "P64.txt"
+        if not inst_path.exists():
+            pytest.skip("P64.txt not found")
+
+        delta_p, sigma, n_select, c1, c2, c3 = read_portfolio_instance(inst_path)
+        qubo = PortfolioQUBO(delta_p, sigma, n_select, c1=c1, c2=c2, c3=c3)
+
+        for norm, hb in [("joint", 1.0), ("separate", 1.0), ("separate", 5.0)]:
+            result = qubo.solve(solver_cls=BSB, normalization=norm,
+                                h_balance=hb, n_iter=5000, dt=0.05, seed=42)
+            assert result["n_selected"] >= 0
+            assert isinstance(result["energy"], float)
+            assert result["diagnostics"]["normalization"] == norm
+
+
+# ======================================================================
+# Test 13: Benchmark data integrity for new suites
+# ======================================================================
+
+class TestScaledBenchmarkData:
+    """Verify scaled benchmark files if they exist."""
+
+    SCALED_DIR = Path(__file__).parent.parent / "benchmarks" / "portfolio_scaled"
+
+    @pytest.mark.parametrize("name,expected_N,expected_Ns", [
+        ("S16", 16, 4),
+        ("S32", 32, 8),
+        ("S64", 64, 16),
+        ("S128", 128, 32),
+        ("S256", 256, 64),
+        ("S512", 512, 128),
+    ])
+    def test_load_scaled_benchmark(self, name, expected_N, expected_Ns):
+        """Scaled benchmark files should load with correct dimensions."""
+        path = self.SCALED_DIR / f"{name}.txt"
+        if not path.exists():
+            pytest.skip(f"Scaled benchmark {path} not found (run --suite scaled first)")
+
+        delta_p, sigma, n_select, c1, c2, c3 = read_portfolio_instance(path)
+
+        assert len(delta_p) == expected_N
+        assert sigma.shape == (expected_N, expected_N)
+        assert n_select == expected_Ns
+
+        # sigma should be symmetric with zero diagonal
+        np.testing.assert_allclose(sigma, sigma.T, atol=1e-8)
+        np.testing.assert_allclose(np.diag(sigma), 0.0, atol=1e-10)
+
+    @pytest.mark.parametrize("name,expected_N", [("P512", 512), ("P1024", 1024)])
+    def test_load_large_benchmark(self, name, expected_N):
+        """Large benchmark files should load with correct dimensions."""
+        path = BENCH_DIR / f"{name}.txt"
+        if not path.exists():
+            pytest.skip(f"Large benchmark {path} not found (run --suite large first)")
+
+        delta_p, sigma, n_select, c1, c2, c3 = read_portfolio_instance(path)
+        assert len(delta_p) == expected_N
+        assert n_select == 4
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

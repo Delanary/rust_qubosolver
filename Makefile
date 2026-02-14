@@ -1,6 +1,6 @@
 CARGO := PATH="/Users/frybochkin/.cargo/bin:$(PATH)" cargo
 
-.PHONY: install clean sync update reinstall build dev microbench sb_bench bench
+.PHONY: install clean sync update reinstall build dev microbench sb_bench sb_sweep bench
 
 # ---------- uv / python ----------
 install:
@@ -31,6 +31,9 @@ microbench:
 
 sb_bench:
 	$(CARGO) run --release --no-default-features --bin sb_bench
+
+sb_sweep:
+	$(CARGO) run --release --no-default-features --bin sb_sweep -- $(ARGS)
 
 bench: dev
 	uv run python -m bench
