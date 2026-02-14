@@ -1,0 +1,42 @@
+[package]
+name = "bifurcation_algos"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "_core"
+crate-type = ["cdylib", "rlib"]
+path = "src_rust/lib.rs"
+
+[dependencies]
+ndarray = "0.16"
+rand = "0.9"
+rayon = "1.10"
+
+[dependencies.pyo3]
+version = "0.23"
+features = ["extension-module"]
+optional = true
+
+[dependencies.numpy]
+version = "0.23"
+optional = true
+
+[features]
+default = ["python"]
+python = ["pyo3", "numpy"]
+
+[[bin]]
+name = "microbench"
+path = "src_rust/bin/microbench.rs"
+
+[[bin]]
+name = "sb_bench"
+path = "src_rust/bin/sb_bench.rs"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+opt-level = 3
+panic = "abort"
+strip = "symbols"

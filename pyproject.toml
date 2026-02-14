@@ -1,0 +1,37 @@
+[project]
+name = "bifurcation_algos"
+version = "0.1.0"
+description = "Add a project description"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "numpy>=1.24.0",
+    "scipy>=1.10.0",
+    "matplotlib>=3.7.0",
+    "jupyterlab>=4.0.0",
+    "ipywidgets>=8.0.0",
+]
+
+[project.scripts]
+run-sb = "bifurcation_algos.run_sb:main"
+run-portfolio = "bifurcation_algos.run_portfolio:main"
+
+[build-system]
+requires = ["maturin>=1.0,<2.0"]
+build-backend = "maturin"
+
+[tool.maturin]
+python-source = "src_python"
+module-name = "bifurcation_algos._core"
+features = ["pyo3/extension-module"]
+
+[dependency-groups]
+dev = [
+    "ipython>=8.0.0",
+    "maturin>=1.0,<2.0",
+    "pytest>=7.0.0",
+]
+
+[tool.uv]
+python-preference = "only-system"
+cache-dir = ".uv-cache"
