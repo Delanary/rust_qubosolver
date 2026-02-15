@@ -434,6 +434,67 @@ class PortfolioQUBO:
             },
         }
 
+    def solve_rust(self, n_iter=5000, dt=0.05, seeds=range(10),
+                   variant="BSB", normalization="joint", h_balance=1.0):
+        """
+        Solve using the Rust SB solver (parallel over seeds).
+
+        Parameters
+        ----------
+        n_iter : int
+        dt : float
+        seeds : iterable of int
+        variant : str, "BSB" or "DSB"
+        normalization : str, "joint" or "separate"
+        h_balance : float (only used with "separate")
+
+        Returns
+        -------
+        list of dict, one per seed:
+            'seed', 'binary', 'energy', 'n_selected', 'is_feasible',
+            'cardinality_ok', 'delta_neutral_ok', 'delta_deviation'
+        """
+        from bifurcation_algos._core import sb_solve
+
+        J, h = self.get_ising()
+
+        # Normalize (same logic as solve())
+        J_max = float(np.abs(J).max()) if J.size > 0 else 0.0
+        h_max = float(np.abs(h).max()) if h.size > 0 else 0.0
+
+        if normalization == "separate":
+            J_scale = max(J_max, 1e-10)
+            h_scale = max(h_max, 1e-10) * h_balance
+            J_norm = J / J_scale
+            h_norm = h / h_scale
+        else:
+            scale = max(J_max, h_max, 1e-10)
+            J_norm = J / scale
+            h_norm = h / scale
+
+        seeds_arr = np.array(list(seeds), dtype=np.uint64)
+        spins_2d, _ = sb_solve(
+            J_norm.ravel().astype(np.float64),
+            h_norm.astype(np.float64),
+            self.N, variant, n_iter, dt, seeds_arr,
+        )
+
+        Q = self.build_qubo()
+        results = []
+        for i, seed in enumerate(seeds_arr):
+            binary = (spins_2d[i] > 0).astype(int)
+            energy = float(binary @ Q @ binary)
+            feas = self.check_feasibility(binary)
+            results.append({
+                "seed": int(seed),
+                "binary": binary,
+                "energy": energy,
+                "n_selected": int(binary.sum()),
+                "is_feasible": feas["cardinality_ok"] and feas["delta_neutral_ok"],
+                **feas,
+            })
+        return results
+
     @staticmethod
     def decode_spins(spins):
         """Convert Ising spins {-1,+1} to binary {0,1}: b_i = (s_i + 1) / 2."""

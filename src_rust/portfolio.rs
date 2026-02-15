@@ -46,6 +46,7 @@ pub enum NormalizationMode {
 pub struct SolveConfig {
     pub penalty_scaling: PenaltyScaling,
     pub normalization: NormalizationMode,
+    pub c1_override: Option<f64>,
     pub c2_override: Option<f64>,
     pub c3_override: Option<f64>,
 }
@@ -55,6 +56,7 @@ impl Default for SolveConfig {
         SolveConfig {
             penalty_scaling: PenaltyScaling::None,
             normalization: NormalizationMode::Joint,
+            c1_override: None,
             c2_override: None,
             c3_override: None,
         }
@@ -239,11 +241,11 @@ impl PortfolioInstance {
         }
     }
 
-    /// Build QUBO with a SolveConfig (penalty scaling + c2/c3 overrides).
+    /// Build QUBO with a SolveConfig (penalty scaling + c1/c2/c3 overrides).
     pub fn build_qubo_with_config(&self, config: &SolveConfig) -> Vec<f64> {
         let n = self.n;
         let ns = self.n_select;
-        let c1 = self.c1;
+        let c1 = config.c1_override.unwrap_or(self.c1);
         let (c2, c3) = self.effective_penalties(config);
 
         let mut q = vec![0.0f64; n * n];

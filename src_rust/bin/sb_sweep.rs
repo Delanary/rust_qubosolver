@@ -221,6 +221,7 @@ fn run_sweep(config: &SweepConfig) {
                         let solve_config = SolveConfig {
                             penalty_scaling: ps,
                             normalization: norm,
+                            c1_override: None,
                             c2_override: c2_ov,
                             c3_override: c3_ov,
                         };

@@ -1,3 +1,1 @@
-cargo run --release --no-default-features --bin sb_diagnose -- \
-  --n 32 --ns 4 --dt 0.05 --n-iter 10000 --seeds 200 --n-instances 5 \
-  --c2 0.01,0.05,0.25,1,5,25 --c3 0.01,0.05,0.25,1,5,25 
+PATH="/Users/frybochkin/.cargo/bin:$PATH" /Users/frybochkin/academy/target/release/sb_diagnose --n 128 --ns 4 --dt 0.02 --n-iter 100 --seeds 100 --n-instances 1000 --n-random 100 --c2 0.1 --c3 0.1 --penalty-scaling none --normalization separate 2>&1
