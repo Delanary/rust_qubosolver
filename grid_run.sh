@@ -1,1 +1,0 @@
-PATH="/Users/frybochkin/.cargo/bin:$PATH" /Users/frybochkin/academy/target/release/sb_diagnose --n 128 --ns 4 --dt 0.02 --n-iter 100 --seeds 100 --n-instances 1000 --n-random 100 --c2 0.1 --c3 0.1 --penalty-scaling none --normalization separate 2>&1
