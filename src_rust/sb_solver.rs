@@ -1,7 +1,6 @@
 use crate::simd_ops;
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
-use rayon::prelude::*;
 use std::ops::{Add, Mul, Neg, Sub};
 
 // ── Float trait ────────────────────────────────────────────────────
@@ -17,6 +16,15 @@ pub trait Float:
     fn abs(self) -> Self;
     fn sqrt(self) -> Self;
     fn dot(a: &[Self], b: &[Self]) -> Self;
+
+    /// Dense matrix-vector: y = A * x, A is m-by-n row-major.
+    /// Default: row-by-row dot products. Overridden for f32 on macOS (Accelerate).
+    fn matvec(a: &[Self], x: &[Self], y: &mut [Self], m: usize, n: usize) {
+        for i in 0..m {
+            let row = &a[i * n..(i + 1) * n];
+            y[i] = Self::dot(row, x);
+        }
+    }
 
     const ZERO: Self;
     const ONE: Self;
@@ -44,6 +52,9 @@ impl Float for f32 {
     #[inline(always)] fn dot(a: &[Self], b: &[Self]) -> Self {
         simd_ops::simd_dot_f32(a, b)
     }
+    #[inline(always)] fn matvec(a: &[Self], x: &[Self], y: &mut [Self], m: usize, n: usize) {
+        crate::accelerate::matvec_f32(a, x, y, m, n);
+    }
     const ZERO: Self = 0.0;
     const ONE: Self = 1.0;
     const NEG_ONE: Self = -1.0;
@@ -62,6 +73,7 @@ pub enum SBVariant {
     DSB,
 }
 
+#[derive(Clone, Copy)]
 pub struct SBConfig {
     pub variant: SBVariant,
     pub n_iter: usize,
@@ -89,35 +101,31 @@ pub struct SBResult<T> {
     pub x_final: Vec<T>,
 }
 
-// ── Solver ─────────────────────────────────────────────────────────
+// ── Shared solver state ─────────────────────────────────────────────
+// Factored out so dense/borrowed/sparse solvers share update logic.
 
-pub struct SBSolver<T: Float> {
-    n: usize,
-    j_flat: Vec<T>,  // N×N row-major
-    h: Vec<T>,       // N
-    x: Vec<T>,       // N
-    y: Vec<T>,       // N
-    jx: Vec<T>,      // N, scratch for mat-vec result
-    sign_x: Vec<T>,  // N, scratch for DSB
-    dt_xi: T,
-    dt_delta: T,
-    dt: T,
-    delta: T,
-    n_iter: usize,
-    variant: SBVariant,
+pub struct SBState<T: Float> {
+    pub n: usize,
+    pub h: Vec<T>,
+    pub x: Vec<T>,
+    pub y: Vec<T>,
+    pub jx: Vec<T>,
+    pub sign_x: Vec<T>,
+    pub dt_xi: T,
+    pub dt_delta: T,
+    pub dt: T,
+    pub delta: T,
+    pub n_iter: usize,
+    pub variant: SBVariant,
 }
 
-impl<T: Float> SBSolver<T> {
-    /// Create solver from Ising parameters (f64) and config.
-    /// J and h are converted to type T.
+impl<T: Float> SBState<T> {
+    /// Create state from Ising parameters (f64) and config.
     pub fn new(j_f64: &[f64], h_f64: &[f64], n: usize, config: SBConfig) -> Self {
-        assert_eq!(j_f64.len(), n * n);
         assert_eq!(h_f64.len(), n);
 
-        let j_flat: Vec<T> = j_f64.iter().map(|&v| T::from_f64(v)).collect();
         let h: Vec<T> = h_f64.iter().map(|&v| T::from_f64(v)).collect();
 
-        // Compute xi from J if not provided
         let xi_f64 = config.xi.unwrap_or_else(|| {
             let j2_sum: f64 = j_f64.iter().map(|v| v * v).sum();
             if j2_sum > 0.0 {
@@ -132,28 +140,223 @@ impl<T: Float> SBSolver<T> {
         let dt_xi = T::from_f64(config.dt * xi_f64);
         let dt_delta = T::from_f64(config.dt * config.delta);
 
-        // Init x, y with small random perturbations: 0.02 * (rand - 0.5)
         let mut rng = SmallRng::seed_from_u64(config.seed);
         let x: Vec<T> = (0..n).map(|_| T::from_f64(0.02 * (rng.random::<f64>() - 0.5))).collect();
         let y: Vec<T> = (0..n).map(|_| T::from_f64(0.02 * (rng.random::<f64>() - 0.5))).collect();
         let jx = vec![T::ZERO; n];
         let sign_x = vec![T::ZERO; n];
 
-        SBSolver {
-            n, j_flat, h, x, y, jx, sign_x,
+        SBState {
+            n, h, x, y, jx, sign_x,
             dt, delta, dt_xi, dt_delta,
             n_iter: config.n_iter,
             variant: config.variant,
         }
     }
 
-    /// Run the full solver.
+    fn extract_result(&self) -> SBResult<T> {
+        let spins: Vec<T> = self.x.iter().map(|&v| signum(v)).collect();
+        let x_final = self.x.clone();
+        SBResult { spins, x_final }
+    }
+}
+
+// ── Element-wise update functions (Pass 2) ─────────────────────────
+// Shared by all solver variants. jx must already be computed.
+
+/// Scalar BSB update (original). Branchy saturation.
+#[inline(never)]
+pub fn update_bsb_scalar<T: Float>(s: &mut SBState<T>, p_t: T) {
+    let n = s.n;
+    let dt_xi = s.dt_xi;
+    let dt_delta = s.dt_delta;
+    let pump_coeff = s.dt * (s.delta - p_t);
+
+    for i in 0..n {
+        s.y[i] = s.y[i] + dt_xi * (s.jx[i] - s.h[i]) - pump_coeff * s.x[i];
+        s.x[i] = s.x[i] + dt_delta * s.y[i];
+
+        if s.x[i] > T::ONE {
+            s.x[i] = T::ONE;
+            s.y[i] = T::ZERO;
+        } else if s.x[i] < T::NEG_ONE {
+            s.x[i] = T::NEG_ONE;
+            s.y[i] = T::ZERO;
+        }
+    }
+}
+
+/// Scalar DSB update: computes sign(x) first, then same element-wise update as BSB.
+/// The sign(x) is written into s.sign_x for the caller to use in the mat-vec.
+#[inline(never)]
+pub fn update_dsb_scalar<T: Float>(s: &mut SBState<T>, p_t: T) {
+    // Pass 2 is identical to BSB
+    update_bsb_scalar(s, p_t);
+}
+
+/// Compute sign(x) into sign_x buffer (used before DSB mat-vec).
+#[inline]
+pub fn compute_sign_x<T: Float>(s: &mut SBState<T>) {
+    for i in 0..s.n {
+        s.sign_x[i] = signum(s.x[i]);
+    }
+}
+
+/// NEON-vectorized BSB/DSB update for f32.
+/// Uses vfmaq_f32 for y/x updates, branchless saturation via vmin/vmax/vbsl.
+/// All vectors (x, y, jx, h) at N=800 = 16 KB total → fits in L1d.
+#[cfg(target_arch = "aarch64")]
+#[no_mangle]
+#[inline(never)]
+pub fn update_bsb_neon_f32(
+    x: &mut [f32], y: &mut [f32], jx: &[f32], h: &[f32],
+    dt_xi: f32, pump_coeff: f32, dt_delta: f32, n: usize,
+) {
+    use std::arch::aarch64::*;
+    let chunks = n / 4;
+
+    unsafe {
+        let v_dt_xi = vdupq_n_f32(dt_xi);
+        let v_pump = vdupq_n_f32(pump_coeff);
+        let v_dt_delta = vdupq_n_f32(dt_delta);
+        let v_one = vdupq_n_f32(1.0);
+        let v_neg_one = vdupq_n_f32(-1.0);
+        let v_zero = vdupq_n_f32(0.0);
+
+        let px = x.as_mut_ptr();
+        let py = y.as_mut_ptr();
+        let pjx = jx.as_ptr();
+        let ph = h.as_ptr();
+
+        for i in 0..chunks {
+            let base = i * 4;
+
+            let vx = vld1q_f32(px.add(base));
+            let vy = vld1q_f32(py.add(base));
+            let vjx = vld1q_f32(pjx.add(base));
+            let vh = vld1q_f32(ph.add(base));
+
+            // y += dt_xi * (jx - h) - pump * x
+            let diff = vsubq_f32(vjx, vh);
+            let mut new_y = vfmaq_f32(vy, v_dt_xi, diff);          // vy + dt_xi * diff
+            new_y = vfmsq_f32(new_y, v_pump, vx);                   // new_y - pump * x
+
+            // x += dt_delta * new_y
+            let mut new_x = vfmaq_f32(vx, v_dt_delta, new_y);       // vx + dt_delta * new_y
+
+            // Branchless saturation: clamp x to [-1, 1], zero y where clamped
+            let over = vcgtq_f32(new_x, v_one);
+            let under = vcltq_f32(new_x, v_neg_one);
+            let clamped = vorrq_u32(over, under);
+
+            new_x = vminq_f32(new_x, v_one);
+            new_x = vmaxq_f32(new_x, v_neg_one);
+            new_y = vbslq_f32(clamped, v_zero, new_y);
+
+            vst1q_f32(px.add(base), new_x);
+            vst1q_f32(py.add(base), new_y);
+        }
+    }
+
+    // Scalar tail
+    for i in (chunks * 4)..n {
+        y[i] = y[i] + dt_xi * (jx[i] - h[i]) - pump_coeff * x[i];
+        x[i] = x[i] + dt_delta * y[i];
+
+        if x[i] > 1.0 {
+            x[i] = 1.0;
+            y[i] = 0.0;
+        } else if x[i] < -1.0 {
+            x[i] = -1.0;
+            y[i] = 0.0;
+        }
+    }
+}
+
+/// Wrapper: NEON update dispatched from SBState for f32.
+#[cfg(target_arch = "aarch64")]
+fn update_bsb_neon_dispatch(s: &mut SBState<f32>, p_t: f32) {
+    let pump_coeff = s.dt * (s.delta - p_t);
+    update_bsb_neon_f32(
+        &mut s.x, &mut s.y, &s.jx, &s.h,
+        s.dt_xi, pump_coeff, s.dt_delta, s.n,
+    );
+}
+
+// ── SBSolver<T> — original solver with owned J ──────────────────────
+
+pub struct SBSolver<T: Float> {
+    j_flat: Vec<T>,  // N×N row-major (owned)
+    pub state: SBState<T>,
+}
+
+impl<T: Float> SBSolver<T> {
+    pub fn new(j_f64: &[f64], h_f64: &[f64], n: usize, config: SBConfig) -> Self {
+        assert_eq!(j_f64.len(), n * n);
+        let j_flat: Vec<T> = j_f64.iter().map(|&v| T::from_f64(v)).collect();
+        let state = SBState::new(j_f64, h_f64, n, config);
+        SBSolver { j_flat, state }
+    }
+
     pub fn solve(&mut self) -> SBResult<T> {
-        let n_iter = self.n_iter;
-        // p[t] = t / (n_iter - 1), matching np.linspace(0, 1, n_iter)
+        self.solve_with_cancel(None)
+    }
+
+    pub fn solve_with_cancel(
+        &mut self,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> SBResult<T> {
+        let n_iter = self.state.n_iter;
         let denom = if n_iter > 1 { (n_iter - 1) as f64 } else { 1.0 };
 
-        match self.variant {
+        match self.state.variant {
+            SBVariant::BSB => {
+                for t in 0..n_iter {
+                    if t & 127 == 0 {
+                        if let Some(c) = cancel {
+                            if c.load(std::sync::atomic::Ordering::Relaxed) { break; }
+                        }
+                    }
+                    let p_t = T::from_f64(t as f64 / denom);
+                    self.step_bsb(p_t);
+                }
+            }
+            SBVariant::DSB => {
+                for t in 0..n_iter {
+                    if t & 127 == 0 {
+                        if let Some(c) = cancel {
+                            if c.load(std::sync::atomic::Ordering::Relaxed) { break; }
+                        }
+                    }
+                    let p_t = T::from_f64(t as f64 / denom);
+                    self.step_dsb(p_t);
+                }
+            }
+        }
+
+        self.state.extract_result()
+    }
+
+    #[inline(always)]
+    pub fn step_bsb(&mut self, p_t: T) {
+        let n = self.state.n;
+        T::matvec(&self.j_flat, &self.state.x, &mut self.state.jx, n, n);
+        update_bsb_scalar(&mut self.state, p_t);
+    }
+
+    #[inline(always)]
+    pub fn step_dsb(&mut self, p_t: T) {
+        let n = self.state.n;
+        compute_sign_x(&mut self.state);
+        T::matvec(&self.j_flat, &self.state.sign_x, &mut self.state.jx, n, n);
+        update_dsb_scalar(&mut self.state, p_t);
+    }
+
+    // ── Parallel variants (same as sequential for now; Accelerate is internally threaded)
+    pub fn solve_parallel(&mut self) -> SBResult<T> {
+        let n_iter = self.state.n_iter;
+        let denom = if n_iter > 1 { (n_iter - 1) as f64 } else { 1.0 };
+        match self.state.variant {
             SBVariant::BSB => {
                 for t in 0..n_iter {
                     let p_t = T::from_f64(t as f64 / denom);
@@ -167,189 +370,183 @@ impl<T: Float> SBSolver<T> {
                 }
             }
         }
-
-        let spins: Vec<T> = self.x.iter().map(|&v| signum(v)).collect();
-        let x_final = self.x.clone();
-        SBResult { spins, x_final }
+        self.state.extract_result()
     }
 
-    /// Single BSB step. Two-pass: mat-vec first, then element-wise update.
-    /// This matches the Python semantics where J @ x uses the full unchanged x.
-    #[inline(always)]
-    pub fn step_bsb(&mut self, p_t: T) {
-        let n = self.n;
-        let dt_xi = self.dt_xi;
-        let dt_delta = self.dt_delta;
-        let pump_coeff = self.dt * (self.delta - p_t);
-
-        // Pass 1: compute Jx = J @ x (full mat-vec with unchanged x)
-        for i in 0..n {
-            let row = &self.j_flat[i * n..(i + 1) * n];
-            self.jx[i] = T::dot(row, &self.x);
+    pub fn bench_matvec(&mut self, n_runs: usize) -> f64 {
+        use std::time::Instant;
+        let n = self.state.n;
+        let start = Instant::now();
+        for _ in 0..n_runs {
+            T::matvec(&self.j_flat, &self.state.x, &mut self.state.jx, n, n);
+            std::hint::black_box(self.state.jx[0]);
         }
-
-        // Pass 2: update y, then x, then clip
-        for i in 0..n {
-            // y[i] += dt_xi * (Jx[i] - h[i]) - pump * x[i]
-            self.y[i] = self.y[i] + dt_xi * (self.jx[i] - self.h[i]) - pump_coeff * self.x[i];
-
-            // x[i] += dt_delta * y[i]
-            self.x[i] = self.x[i] + dt_delta * self.y[i];
-
-            // Saturation
-            if self.x[i] > T::ONE {
-                self.x[i] = T::ONE;
-                self.y[i] = T::ZERO;
-            } else if self.x[i] < T::NEG_ONE {
-                self.x[i] = T::NEG_ONE;
-                self.y[i] = T::ZERO;
-            }
-        }
+        start.elapsed().as_secs_f64()
     }
 
-    /// Single DSB step. Uses sign(x) in the mat-vec.
-    #[inline(always)]
-    pub fn step_dsb(&mut self, p_t: T) {
-        let n = self.n;
-        let dt_xi = self.dt_xi;
-        let dt_delta = self.dt_delta;
-        let pump_coeff = self.dt * (self.delta - p_t);
+    pub fn bench_matvec_par(&mut self, n_runs: usize) -> f64 {
+        self.bench_matvec(n_runs)
+    }
+}
 
-        // Precompute sign(x) (DSB uses discretized spins)
-        for i in 0..n {
-            self.sign_x[i] = signum(self.x[i]);
-        }
+// ── SBSolverRef<'a, T> — borrowed J, shared across rayon seeds ────
 
-        // Pass 1: compute Js = J @ sign(x) (unchanged sign_x)
-        for i in 0..n {
-            let row = &self.j_flat[i * n..(i + 1) * n];
-            self.jx[i] = T::dot(row, &self.sign_x);
-        }
+pub struct SBSolverRef<'a, T: Float> {
+    j_flat: &'a [T],    // borrowed, not owned
+    pub state: SBState<T>,
+}
 
-        // Pass 2: update y, x, clip
-        for i in 0..n {
-            self.y[i] = self.y[i] + dt_xi * (self.jx[i] - self.h[i]) - pump_coeff * self.x[i];
-            self.x[i] = self.x[i] + dt_delta * self.y[i];
-
-            if self.x[i] > T::ONE {
-                self.x[i] = T::ONE;
-                self.y[i] = T::ZERO;
-            } else if self.x[i] < T::NEG_ONE {
-                self.x[i] = T::NEG_ONE;
-                self.y[i] = T::ZERO;
-            }
-        }
+impl<'a, T: Float> SBSolverRef<'a, T> {
+    /// Create solver with a borrowed J matrix (already converted to type T).
+    /// xi must be precomputed by the caller if j_f64 is not available.
+    pub fn new(j: &'a [T], h_f64: &[f64], n: usize, j_f64_for_xi: &[f64], config: SBConfig) -> Self {
+        assert_eq!(j.len(), n * n);
+        let state = SBState::new(j_f64_for_xi, h_f64, n, config);
+        SBSolverRef { j_flat: j, state }
     }
 
-    // ── Parallel variants ─────────────────────────────────────────
-
-    /// Run the full solver with parallel mat-vec.
-    pub fn solve_parallel(&mut self) -> SBResult<T> {
-        let n_iter = self.n_iter;
+    pub fn solve(&mut self) -> SBResult<T> {
+        let n_iter = self.state.n_iter;
         let denom = if n_iter > 1 { (n_iter - 1) as f64 } else { 1.0 };
 
-        match self.variant {
+        match self.state.variant {
             SBVariant::BSB => {
                 for t in 0..n_iter {
                     let p_t = T::from_f64(t as f64 / denom);
-                    self.step_bsb_par(p_t);
+                    let n = self.state.n;
+                    T::matvec(self.j_flat, &self.state.x, &mut self.state.jx, n, n);
+                    update_bsb_scalar(&mut self.state, p_t);
                 }
             }
             SBVariant::DSB => {
                 for t in 0..n_iter {
                     let p_t = T::from_f64(t as f64 / denom);
-                    self.step_dsb_par(p_t);
+                    let n = self.state.n;
+                    compute_sign_x(&mut self.state);
+                    T::matvec(self.j_flat, &self.state.sign_x, &mut self.state.jx, n, n);
+                    update_dsb_scalar(&mut self.state, p_t);
                 }
             }
         }
 
-        let spins: Vec<T> = self.x.iter().map(|&v| signum(v)).collect();
-        let x_final = self.x.clone();
-        SBResult { spins, x_final }
-    }
-
-    /// BSB step with parallel mat-vec (Pass 1 uses rayon).
-    pub fn step_bsb_par(&mut self, p_t: T) {
-        let n = self.n;
-        let dt_xi = self.dt_xi;
-        let dt_delta = self.dt_delta;
-        let pump_coeff = self.dt * (self.delta - p_t);
-
-        // Pass 1: parallel mat-vec — split borrows to satisfy Rust
-        let j_flat = &self.j_flat;
-        let x = &self.x;
-        self.jx.par_iter_mut().enumerate().for_each(|(i, jx_i)| {
-            let row = &j_flat[i * n..(i + 1) * n];
-            *jx_i = T::dot(row, x);
-        });
-
-        // Pass 2: sequential element-wise update (cheap, not worth parallelizing)
-        for i in 0..n {
-            self.y[i] = self.y[i] + dt_xi * (self.jx[i] - self.h[i]) - pump_coeff * self.x[i];
-            self.x[i] = self.x[i] + dt_delta * self.y[i];
-
-            if self.x[i] > T::ONE {
-                self.x[i] = T::ONE;
-                self.y[i] = T::ZERO;
-            } else if self.x[i] < T::NEG_ONE {
-                self.x[i] = T::NEG_ONE;
-                self.y[i] = T::ZERO;
-            }
-        }
-    }
-
-    /// DSB step with parallel mat-vec.
-    pub fn step_dsb_par(&mut self, p_t: T) {
-        let n = self.n;
-        let dt_xi = self.dt_xi;
-        let dt_delta = self.dt_delta;
-        let pump_coeff = self.dt * (self.delta - p_t);
-
-        for i in 0..n {
-            self.sign_x[i] = signum(self.x[i]);
-        }
-
-        // Pass 1: parallel mat-vec
-        let j_flat = &self.j_flat;
-        let sign_x = &self.sign_x;
-        self.jx.par_iter_mut().enumerate().for_each(|(i, jx_i)| {
-            let row = &j_flat[i * n..(i + 1) * n];
-            *jx_i = T::dot(row, sign_x);
-        });
-
-        // Pass 2: sequential
-        for i in 0..n {
-            self.y[i] = self.y[i] + dt_xi * (self.jx[i] - self.h[i]) - pump_coeff * self.x[i];
-            self.x[i] = self.x[i] + dt_delta * self.y[i];
-
-            if self.x[i] > T::ONE {
-                self.x[i] = T::ONE;
-                self.y[i] = T::ZERO;
-            } else if self.x[i] < T::NEG_ONE {
-                self.x[i] = T::NEG_ONE;
-                self.y[i] = T::ZERO;
-            }
-        }
+        self.state.extract_result()
     }
 }
 
-// ── Multi-seed parallel solve ─────────────────────────────────────
+// ── SBSolverSparse<'a, T> — borrowed CSR matrix ────────────────────
 
-/// Run multiple seeds in parallel (one solver per thread), return all results.
-/// Each result is (seed, spins_as_T, x_final_as_T).
-pub fn solve_multi_seed_parallel<T: Float>(
-    j_f64: &[f64],
-    h_f64: &[f64],
-    n: usize,
-    variant: SBVariant,
-    n_iter: usize,
-    dt: f64,
-    seeds: &[u64],
-) -> Vec<(u64, Vec<T>, Vec<T>)> {
-    seeds.par_iter().map(|&seed| {
-        let config = SBConfig { variant, n_iter, dt, seed, ..Default::default() };
-        let mut solver: SBSolver<T> = SBSolver::new(j_f64, h_f64, n, config);
-        let result = solver.solve();
-        (seed, result.spins, result.x_final)
-    }).collect()
+pub struct SBSolverSparse<'a, T: Float> {
+    j_csr: &'a crate::sparse::CsrMatrix<T>,
+    pub state: SBState<T>,
+}
+
+impl<'a, T: Float> SBSolverSparse<'a, T> {
+    pub fn new(
+        j_csr: &'a crate::sparse::CsrMatrix<T>,
+        h_f64: &[f64],
+        n: usize,
+        j_f64_for_xi: &[f64],
+        config: SBConfig,
+    ) -> Self {
+        assert_eq!(j_csr.n_rows, n);
+        assert_eq!(j_csr.n_cols, n);
+        let state = SBState::new(j_f64_for_xi, h_f64, n, config);
+        SBSolverSparse { j_csr, state }
+    }
+
+    pub fn solve(&mut self) -> SBResult<T> {
+        let n_iter = self.state.n_iter;
+        let denom = if n_iter > 1 { (n_iter - 1) as f64 } else { 1.0 };
+
+        match self.state.variant {
+            SBVariant::BSB => {
+                for t in 0..n_iter {
+                    let p_t = T::from_f64(t as f64 / denom);
+                    self.j_csr.spmv(&self.state.x, &mut self.state.jx);
+                    update_bsb_scalar(&mut self.state, p_t);
+                }
+            }
+            SBVariant::DSB => {
+                for t in 0..n_iter {
+                    let p_t = T::from_f64(t as f64 / denom);
+                    compute_sign_x(&mut self.state);
+                    self.j_csr.spmv(&self.state.sign_x, &mut self.state.jx);
+                    update_dsb_scalar(&mut self.state, p_t);
+                }
+            }
+        }
+
+        self.state.extract_result()
+    }
+
+    /// Solve using NEON-optimized element-wise update (f32 only on aarch64).
+    #[cfg(target_arch = "aarch64")]
+    pub fn solve_neon(&mut self) -> SBResult<f32>
+    where
+        T: Into<f32> + From<f32>,
+    {
+        // Only available for f32 solver, handled at call site
+        unimplemented!("solve_neon is specialized via SBSolverSparse<f32>")
+    }
+}
+
+// Specialized f32 solve with NEON update for SBSolverSparse
+#[cfg(target_arch = "aarch64")]
+impl<'a> SBSolverSparse<'a, f32> {
+    pub fn solve_with_neon_update(&mut self) -> SBResult<f32> {
+        let n_iter = self.state.n_iter;
+        let denom = if n_iter > 1 { (n_iter - 1) as f64 } else { 1.0 };
+
+        match self.state.variant {
+            SBVariant::BSB => {
+                for t in 0..n_iter {
+                    let p_t = f32::from_f64(t as f64 / denom);
+                    // Use NEON-optimized SpMV (spmv_best) instead of scalar
+                    self.j_csr.spmv_best(&self.state.x, &mut self.state.jx);
+                    update_bsb_neon_dispatch(&mut self.state, p_t);
+                }
+            }
+            SBVariant::DSB => {
+                for t in 0..n_iter {
+                    let p_t = f32::from_f64(t as f64 / denom);
+                    compute_sign_x(&mut self.state);
+                    self.j_csr.spmv_best(&self.state.sign_x, &mut self.state.jx);
+                    update_bsb_neon_dispatch(&mut self.state, p_t);
+                }
+            }
+        }
+
+        self.state.extract_result()
+    }
+}
+
+// Also add NEON solve for SBSolverRef<f32> (dense + NEON update)
+#[cfg(target_arch = "aarch64")]
+impl<'a> SBSolverRef<'a, f32> {
+    pub fn solve_with_neon_update(&mut self) -> SBResult<f32> {
+        let n_iter = self.state.n_iter;
+        let denom = if n_iter > 1 { (n_iter - 1) as f64 } else { 1.0 };
+
+        match self.state.variant {
+            SBVariant::BSB => {
+                for t in 0..n_iter {
+                    let p_t = f32::from_f64(t as f64 / denom);
+                    let n = self.state.n;
+                    f32::matvec(self.j_flat, &self.state.x, &mut self.state.jx, n, n);
+                    update_bsb_neon_dispatch(&mut self.state, p_t);
+                }
+            }
+            SBVariant::DSB => {
+                for t in 0..n_iter {
+                    let p_t = f32::from_f64(t as f64 / denom);
+                    let n = self.state.n;
+                    compute_sign_x(&mut self.state);
+                    f32::matvec(self.j_flat, &self.state.sign_x, &mut self.state.jx, n, n);
+                    update_bsb_neon_dispatch(&mut self.state, p_t);
+                }
+            }
+        }
+
+        self.state.extract_result()
+    }
 }

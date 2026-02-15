@@ -9,9 +9,9 @@ from .simulated_bifurcation import (
     SBBase,
     read_gset,
     maxcut_value,
-    example_gset,
-    example_gset2,
-    example_random_10,
+    GSET_BEST_KNOWN,
+    gset_benchmark,
+    print_gset_results,
 )
 
 from .portfolio import (
@@ -40,15 +40,26 @@ _sb_exports = [
     "SBBase",
     "read_gset",
     "maxcut_value",
-    "example_gset",
-    "example_gset2",
-    "example_random_10",
+    "GSET_BEST_KNOWN",
+    "gset_benchmark",
+    "print_gset_results",
 ]
 
 # Import Rust core module if available
+_rust_exports = []
 try:
-    from . import _core
-    __all__ = _sb_exports + _portfolio_exports + ["_core"]
+    from ._core import (
+        sb_solve, sb_solve_shared, sb_solve_sparse,
+        sb_microbench, sb_microbench_shared, sb_microbench_sparse,
+        sb_bench_matvec, sb_bench_spmv,
+    )
+    _rust_exports = [
+        "sb_solve", "sb_solve_shared", "sb_solve_sparse",
+        "sb_microbench", "sb_microbench_shared", "sb_microbench_sparse",
+        "sb_bench_matvec", "sb_bench_spmv",
+    ]
 except ImportError:
     # Rust module not built yet
-    __all__ = _sb_exports + _portfolio_exports
+    pass
+
+__all__ = _sb_exports + _portfolio_exports + _rust_exports

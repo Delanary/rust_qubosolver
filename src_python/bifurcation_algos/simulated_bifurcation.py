@@ -1,7 +1,7 @@
+import time
 import numpy as np
 from pathlib import Path
 from scipy.sparse import coo_matrix, csr_matrix, issparse
-import matplotlib.pyplot as plt
 
 
 # -----------------------------
@@ -12,20 +12,73 @@ def read_gset(filename, negate=True):
     Прочитать файл из набора Gset и вернуть разреженную матрицу смежности.
 
     Формат Gset:
-      первая строка:  N  M   (число вершин и рёбер)
+      первая строка:  N  M  [optional fields...]   (число вершин и рёбер)
       далее M строк:  i  j  w  (рёбра и их веса)
+
+    Некоторые файлы имеют комментарии (строки начинающиеся с 'c' или '%')
+    или дополнительные поля в заголовке. Парсер обрабатывает все варианты.
 
     Если negate=True, возвращаем матрицу J = -W
     """
     with open(filename, "r") as f:
-        data = f.readlines()
+        lines = f.readlines()
 
-    n_v, n_e = (int(x) for x in data[0].split())
-    # каждая строка: i j w
-    graph = np.array([[int(v) for v in line.split()] for line in data[1:]], dtype=int)
+    # Skip blank lines and comments (lines starting with c, %, #)
+    data = []
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped[0] in ('c', '%', '#'):
+            continue
+        data.append(stripped)
 
-    if n_e != graph.shape[0]:
-        raise ValueError(f"Число рёбер в шапке ({n_e}) не совпадает с числом строк ({graph.shape[0]})")
+    if not data:
+        raise ValueError(f"No data found in {filename}")
+
+    # Detect header vs headerless format.
+    # Standard Gset header: "N M" (2 tokens).
+    # Some files have extra fields: "N M ..." (3+ tokens).
+    # Headerless files (e.g. G14) start directly with edges: "i j w".
+    header_parts = data[0].split()
+    if len(header_parts) == 2:
+        # Unambiguous header: N M
+        n_v = int(header_parts[0])
+        n_e = int(header_parts[1])
+        edge_start = 1
+    else:
+        # 3+ tokens: try as header, fall back to headerless
+        n_v_candidate = int(header_parts[0])
+        n_e_candidate = int(header_parts[1])
+        if n_e_candidate == len(data) - 1:
+            # Remaining lines match declared edge count → valid header
+            n_v = n_v_candidate
+            n_e = n_e_candidate
+            edge_start = 1
+        else:
+            # Headerless: all lines are edges, infer N from max vertex index
+            edge_start = 0
+            n_e = len(data)
+            n_v = None  # inferred below
+
+    # Parse edge lines: i j w
+    edges = []
+    for line in data[edge_start:]:
+        parts = line.split()
+        if len(parts) >= 3:
+            edges.append((int(parts[0]), int(parts[1]), int(parts[2])))
+        elif len(parts) == 2:
+            # Some files omit weights (default to 1)
+            edges.append((int(parts[0]), int(parts[1]), 1))
+
+    graph = np.array(edges, dtype=int)
+
+    if graph.shape[0] != n_e:
+        raise ValueError(
+            f"Edge count mismatch: header says {n_e}, found {graph.shape[0]} in {filename}"
+        )
+
+    # Infer N from max vertex index for headerless files
+    if n_v is None:
+        n_v = int(graph[:, :2].max())
 
     # строим симметричную разреженную матрицу
     row = np.concatenate([graph[:, 0] - 1, graph[:, 1] - 1])
@@ -35,7 +88,6 @@ def read_gset(filename, negate=True):
     W = coo_matrix((w, (row, col)), shape=(n_v, n_v), dtype=float)
 
     if negate:
-        # J = -W, как в их коде; с этим J ниже работает формула для cut
         return -W.tocsr()
     return W.tocsr()
 
@@ -62,6 +114,212 @@ def maxcut_value(J, x):
     Js = J.dot(s)
     cut = 0.25 * np.sum(Js * s) - 0.25 * J.sum()
     return float(cut)
+
+
+# -----------------------------
+# 2b. Best-known MaxCut values for Gset instances (from literature)
+# -----------------------------
+GSET_BEST_KNOWN = {
+    "G1": 11624, "G2": 11620, "G3": 11622, "G4": 11646, "G5": 11631,
+    "G6": 2178, "G7": 2006, "G8": 2005, "G9": 2054, "G10": 2000,
+    "G11": 564, "G12": 556, "G13": 582,
+    "G14": 3064, "G15": 3050, "G16": 3052, "G17": 3047,
+    "G18": 992, "G19": 906, "G20": 941, "G21": 931,
+    "G22": 13359, "G23": 13344, "G24": 13337, "G25": 13340,
+    "G26": 13328, "G27": 3341, "G28": 3298, "G29": 3405,
+    "G30": 3413, "G31": 3310,
+    "G32": 1410, "G33": 1382, "G34": 1384,
+    "G35": 7687, "G36": 7680, "G37": 7691, "G38": 7688,
+    "G39": 2408, "G40": 2400, "G41": 2405, "G42": 2481,
+    "G43": 6660, "G44": 6650, "G45": 6654, "G46": 6649, "G47": 6657,
+    "G48": 6000, "G49": 6000, "G50": 5880,
+    "G51": 3848, "G52": 3851, "G53": 3850, "G54": 3852,
+    "G55": 10299, "G56": 4017, "G57": 3494,
+    "G58": 19293, "G59": 6086, "G60": 14188, "G61": 5796, "G62": 4870,
+    "G63": 27045, "G64": 8751, "G65": 5562, "G66": 6364, "G67": 6950,
+    "G70": 9541, "G72": 7006,
+}
+
+
+# -----------------------------
+# 2c. Gset benchmark runner (Toshiba-style interface)
+# -----------------------------
+def gset_benchmark(
+    gset_dir,
+    instances=None,
+    *,
+    variant="BSB",
+    steps=0,
+    loops=0,
+    timeout=10.0,
+    target=None,
+    seeds_per_loop=16,
+    dt=0.5,
+    verbose=True,
+):
+    """
+    Run MaxCut benchmark on Gset instances with Toshiba-style parameters.
+
+    Parameters
+    ----------
+    gset_dir : path to directory containing G*.txt files
+    instances : list of instance names (e.g. ["G1", "G14"]); None = all found
+    variant : "BSB" or "DSB"
+    steps : iterations per solver call; 0 = auto-calibrate
+    loops : max number of solver calls per instance; 0 = auto (fill timeout)
+    timeout : wall-clock seconds per instance
+    target : dict {name: best_known_cut}; None = use GSET_BEST_KNOWN
+    seeds_per_loop : number of random seeds per solver call
+    dt : integration timestep
+    verbose : print progress table
+
+    Returns
+    -------
+    list of dicts with keys: instance, node, edge, weight_type, target,
+                             time_sec, result, diff
+    """
+    from ._core import sb_solve_sparse
+
+    gset_dir = Path(gset_dir)
+    if target is None:
+        target = GSET_BEST_KNOWN
+
+    if instances is None:
+        paths = sorted(gset_dir.glob("G*.txt"))
+    else:
+        paths = [gset_dir / f"{name}.txt" for name in instances]
+
+    results = []
+
+    if verbose:
+        print(f"{'instance':>8s}  {'node':>6s}  {'edge':>6s}  {'weight':>8s}  "
+              f"{'target':>7s}  {'time[s]':>8s}  {'result':>7s}  {'diff':>5s}")
+        print("-" * 65)
+
+    for inst_path in paths:
+        name = inst_path.stem
+
+        J = read_gset(inst_path)
+        n = J.shape[0]
+        n_edges = J.nnz // 2
+
+        # Determine weight type from original weights (J = -W, so W = -J.data)
+        original_w = -J.data
+        unique_abs = sorted(set(int(abs(w)) for w in original_w))
+        has_neg = bool(np.any(original_w < 0))
+        wt_str = ",".join(str(w) for w in unique_abs)
+        weight_type = f"+{wt_str},-{wt_str}" if has_neg else f"+{wt_str}"
+
+        # Normalize: J / jmax = -W / max(|W|) — correct sign for Rust solver
+        jmax = np.abs(J).max()
+        J_normed = J / jmax if jmax > 0 else J
+        J_csr = csr_matrix(J_normed)
+
+        indptr_i = J_csr.indptr.astype(np.int32)
+        indices_i = J_csr.indices.astype(np.int32)
+        data_i = J_csr.data.astype(np.float64)
+        h_i = np.zeros(n, dtype=np.float64)
+
+        # Pre-compute xi from sparse data (avoids N*N dense allocation in Rust)
+        j2_sum = J_normed.power(2).sum()
+        xi = 0.5 * np.sqrt(n - 1) / np.sqrt(j2_sum) if j2_sum > 0 else 1.0
+
+        inst_target = target.get(name, None)
+
+        # Auto-calibrate steps: run 1000-iter probe, target ~0.2s per call
+        effective_steps = steps
+        t_cal = None
+        if effective_steps == 0:
+            t0 = time.perf_counter()
+            sb_solve_sparse(
+                indptr_i, indices_i, data_i, h_i, n,
+                variant=variant, n_iter=1000, dt=dt,
+                seeds=np.arange(1, dtype=np.uint64), xi=xi,
+            )
+            t_cal = time.perf_counter() - t0
+            effective_steps = max(1000, int(1000 * 0.2 / max(t_cal, 1e-6)))
+            effective_steps = min(effective_steps, 500_000)
+
+        # Auto-compute loops: fill the timeout budget
+        effective_loops = loops
+        if effective_loops == 0:
+            if t_cal is None:
+                t0 = time.perf_counter()
+                sb_solve_sparse(
+                    indptr_i, indices_i, data_i, h_i, n,
+                    variant=variant, n_iter=1000, dt=dt,
+                    seeds=np.arange(1, dtype=np.uint64), xi=xi,
+                )
+                t_cal = time.perf_counter() - t0
+            est_call = effective_steps * t_cal / 1000 * seeds_per_loop
+            effective_loops = max(1, int(timeout / max(est_call, 0.01)) + 1)
+            effective_loops = min(effective_loops, 10000)
+
+        # Main benchmark loop
+        t_start = time.perf_counter()
+        best_cut = 0
+        seed_offset = 0
+
+        for loop_idx in range(effective_loops):
+            seeds = np.arange(
+                seed_offset, seed_offset + seeds_per_loop, dtype=np.uint64
+            )
+
+            spins, _ = sb_solve_sparse(
+                indptr_i, indices_i, data_i, h_i, n,
+                variant=variant, n_iter=effective_steps, dt=dt,
+                seeds=seeds, xi=xi,
+            )
+
+            for i in range(seeds_per_loop):
+                cut = maxcut_value(J, spins[i].reshape(-1, 1))
+                best_cut = max(best_cut, int(cut))
+
+            elapsed = time.perf_counter() - t_start
+
+            if inst_target is not None and best_cut >= inst_target:
+                break
+
+            if elapsed >= timeout:
+                break
+
+            seed_offset += seeds_per_loop
+
+        elapsed = time.perf_counter() - t_start
+        diff = (inst_target - best_cut) if inst_target is not None else None
+
+        result = {
+            "instance": name,
+            "node": n,
+            "edge": n_edges,
+            "weight_type": weight_type,
+            "target": inst_target,
+            "time_sec": elapsed,
+            "result": best_cut,
+            "diff": diff,
+        }
+        results.append(result)
+
+        if verbose:
+            diff_str = str(diff) if diff is not None else "?"
+            tgt_str = str(inst_target) if inst_target is not None else "?"
+            print(f"{name:>8s}  {n:>6d}  {n_edges:>6d}  {weight_type:>8s}  "
+                  f"{tgt_str:>7s}  {elapsed:>8.2f}  {best_cut:>7d}  {diff_str:>5s}")
+
+    return results
+
+
+def print_gset_results(results):
+    """Print benchmark results in Toshiba-style table format."""
+    print(f"{'instance':>8s}  {'node':>6s}  {'edge':>6s}  {'weight':>8s}  "
+          f"{'target':>7s}  {'time[s]':>8s}  {'result':>7s}  {'diff':>5s}")
+    print("-" * 65)
+    for r in results:
+        diff_str = str(r["diff"]) if r["diff"] is not None else "?"
+        tgt_str = str(r["target"]) if r["target"] is not None else "?"
+        print(f"{r['instance']:>8s}  {r['node']:>6d}  {r['edge']:>6d}  "
+              f"{r['weight_type']:>8s}  {tgt_str:>7s}  {r['time_sec']:>8.2f}  "
+              f"{r['result']:>7d}  {diff_str:>5s}")
 
 
 # -----------------------------
@@ -259,123 +517,3 @@ class DSB(SBBase):
             y[mask] = 0.0
 
 
-# -----------------------------
-# 7. Примеры использования
-# -----------------------------
-def example_gset():
-    """
-    Пример: решаем один из графов Gset (нужно положить файл в папку Gset_num или любую другую).
-    Путь можно поменять под свою структуру каталогов.
-    """
-    path = Path("Gset_num/G55.txt")   # пример, как было у вас; поменяйте при необходимости
-    J = read_gset(path)               # J = -W, разреженная матрица N x N
-    N = J.shape[0]
-
-    # Для воспроизводимости можно задать seed
-    solver = DSB(J, n_iter=100000, dt=0.5, seed=44)
-    traj = solver.run(record_trajectory=True)
-
-    # дискретизуем решение
-    x_final = np.sign(solver.x)
-    cut = maxcut_value(J, x_final)
-    print("Gset example (DSB)")
-    print("  N =", N)
-    print("  Max-Cut value (по найденному решению) =", cut)
-
-    # По желанию: рисуем динамику для нескольких вершин
-    plt.figure()
-    for i in range(min(N, 10)):
-        plt.plot(traj[:, i], label=f"x_{i}")
-    plt.xlabel("iteration")
-    plt.ylabel("x_i")
-    plt.title("DSB dynamics on Gset instance")
-    plt.legend()
-    plt.show()
-
-
-def example_gset2():
-    """
-    Пример: решаем один из графов Gset (нужно положить файл в папку Gset_num или любую другую).
-    Путь можно поменять под свою структуру каталогов.
-    """
-    path = Path("Gset_num/G55.txt")   # пример, как было у вас; поменяйте при необходимости
-    J = read_gset(path)               # J = -W, разреженная матрица N x N
-    N = J.shape[0]
-
-    # Для воспроизводимости можно задать seed
-    solver = BSB(J, n_iter=100000, dt=0.5, seed=44)
-    traj = solver.run(record_trajectory=True)
-
-    # дискретизуем решение
-    x_final = np.sign(solver.x)
-    cut = maxcut_value(J, x_final)
-    print("Gset example (DSB)")
-    print("  N =", N)
-    print("  Max-Cut value (по найденному решению) =", cut)
-
-    # По желанию: рисуем динамику для нескольких вершин
-    plt.figure()
-    for i in range(min(N, 10)):
-        plt.plot(traj[:, i], label=f"x_{i}")
-    plt.xlabel("iteration")
-    plt.ylabel("x_i")
-    plt.title("BSB dynamics on Gset instance")
-    plt.legend()
-    plt.show()
-
-
-def example_random_10():
-    """
-    Пример: случайный Max-Cut на 10 вершинах.
-    Здесь удобно ещё и нарисовать динамику всех x_i.
-    """
-    N = 10
-    rng = np.random.default_rng(0)
-
-    # Генерируем случайную симметричную матрицу весов W (без петель)
-    W_upper = rng.integers(1, 10, size=(N, N))
-    mask = rng.random((N, N)) < 0.5           # вероятность ребра 0.5
-    W = np.triu(W_upper * mask, 1)
-    W = W + W.T                               # симметризация
-    J = -coo_matrix(W).tocsr()                # как и в Gset: J = -W
-
-    print("Random 10-node graph:")
-    print("Weights matrix W:")
-    print(W)
-
-    # --- запускаем три разных варианта SB ---
-    n_iter = 100
-
-    bsb = BSB(J, n_iter=n_iter, dt=0.1, seed=1)
-    traj_bsb = bsb.run(record_trajectory=True)
-    x_bsb = np.sign(bsb.x)
-    cut_bsb = maxcut_value(J, x_bsb)
-
-    dsb = DSB(J, n_iter=n_iter, dt=0.1, seed=1)
-    traj_dsb = dsb.run(record_trajectory=True)
-    x_dsb = np.sign(dsb.x)
-    cut_dsb = maxcut_value(J, x_dsb)
-
-    print("\nCut values on random 10-node graph:")
-    print("  BSB:", cut_bsb)
-    print("  DSB:", cut_dsb)
-
-    # --- рисуем динамику x_i для DSB как пример ---
-    plt.figure(figsize=(8, 4))
-    for i in range(N):
-        plt.plot(traj_dsb[:, i], alpha=0.8, label=f"x_{i}")
-    plt.axhline(0, linestyle="--")
-    plt.xlabel("Iteration")
-    plt.ylabel("x_i")
-    plt.title("DSB: динамика x_i для случайного графа (N=10)")
-    plt.legend(loc="upper right", ncol=2, fontsize=8)
-    plt.tight_layout()
-    plt.show()
-
-
-if __name__ == "__main__":
-    # Пример с Gset (если у вас есть файл G55.txt в указанной папке)
-    # example_gset()
-
-    # Пример со случайным графом на 10 вершинах
-    example_random_10()

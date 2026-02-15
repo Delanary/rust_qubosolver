@@ -1,6 +1,6 @@
 CARGO := PATH="/Users/frybochkin/.cargo/bin:$(PATH)" cargo
 
-.PHONY: install clean sync update reinstall build dev microbench sb_bench sb_sweep bench
+.PHONY: install clean sync update reinstall dev bench asm-matvec asm-spmv asm-update asm-step
 
 # ---------- uv / python ----------
 install:
@@ -19,21 +19,25 @@ update:
 reinstall: clean install
 
 # ---------- rust build ----------
-build:
-	$(CARGO) build --release --no-default-features
-
 dev:
 	uv run maturin develop --release
 
-# ---------- benchmarks ----------
-microbench:
-	$(CARGO) run --release --no-default-features --bin microbench
+bench:
+	$(CARGO) build --release --bin bench_hwc --no-default-features
+	./target/release/bench_hwc 800 10000
 
-sb_bench:
-	$(CARGO) run --release --no-default-features --bin sb_bench
+# ---------- assembly inspection ----------
+asm-matvec:
+	$(CARGO) asm --release --no-default-features --bin bench_hwc "matvec_f32_sgemm"
 
-sb_sweep:
-	$(CARGO) run --release --no-default-features --bin sb_sweep -- $(ARGS)
+asm-sgemv:
+	$(CARGO) asm --release --no-default-features --bin bench_hwc "matvec_f32_sgemv"
 
-bench: dev
-	uv run python -m bench
+asm-simd:
+	$(CARGO) asm --release --no-default-features --bin bench_hwc "matvec_f32_simd"
+
+asm-spmv:
+	$(CARGO) asm --release --no-default-features --bin bench_hwc "spmv_neon"
+
+asm-update:
+	$(CARGO) asm --release --no-default-features --bin bench_hwc "update_bsb_neon"

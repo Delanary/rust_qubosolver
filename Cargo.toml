@@ -13,6 +13,7 @@ ndarray = "0.16"
 rand = "0.9"
 rand_distr = "0.5"
 rayon = "1.10"
+libc = "0.2"
 
 [dependencies.pyo3]
 version = "0.23"
@@ -28,20 +29,8 @@ default = ["python"]
 python = ["pyo3", "numpy"]
 
 [[bin]]
-name = "microbench"
-path = "src_rust/bin/microbench.rs"
-
-[[bin]]
-name = "sb_bench"
-path = "src_rust/bin/sb_bench.rs"
-
-[[bin]]
-name = "sb_sweep"
-path = "src_rust/bin/sb_sweep.rs"
-
-[[bin]]
-name = "sb_diagnose"
-path = "src_rust/bin/sb_diagnose.rs"
+name = "bench_hwc"
+path = "src_rust/bin/bench_hwc.rs"
 
 [profile.release]
 lto = "fat"
