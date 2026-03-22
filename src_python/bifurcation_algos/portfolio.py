@@ -168,10 +168,6 @@ class PortfolioQUBO:
         self._build_day_components()
         self._build_tick_components()
 
-    # ------------------------------------------------------------------
-    # Day/tick separation (Eq. 6 and Appendix B)
-    # ------------------------------------------------------------------
-
     def _build_day_components(self):
         """
         Compute Ising components from day-varying data (sigma matrix + cardinality penalty).
@@ -186,29 +182,14 @@ class PortfolioQUBO:
         Ns = self.n_select
         c2 = self._c2_eff
 
-        # Cost: off-diagonal from sigma
         Q_day = self.sigma.copy()
         np.fill_diagonal(Q_day, 0.0)
-
-        # Cardinality penalty: c2 * (sum(b) - Ns)^2
-        # Expanded: c2 * [sum_ij b_i*b_j - 2*Ns*sum_i b_i + Ns^2]
-        # In matrix form: Q_{ij} += c2 for all i,j; Q_{ii} += c2*(1-2*Ns) - c2 = -2*c2*Ns
-        Q_day += c2
-        np.fill_diagonal(Q_day, np.diag(Q_day) + c2 * (1 - 2 * Ns) - c2)
-        # Simplification: diagonal gets c2*(1-2*Ns), off-diag gets +c2
-        # But we already added c2 to everything (including diagonal), so subtract c2 from diagonal
-        # and add the correct diagonal term. Let me redo this cleanly:
-
-        # Actually let me build it cleanly from scratch
-        Q_day = self.sigma.copy()
-        np.fill_diagonal(Q_day, 0.0)  # cost off-diagonal only
 
         Q_card = c2 * np.ones((N, N))
         np.fill_diagonal(Q_card, c2 * (1 - 2 * Ns))
 
         Q_day = Q_day + Q_card
 
-        # Convert to Ising: J = -Q/2 (zero diagonal), h = row_sum(Q)/2
         self._J_day = -Q_day / 2.0
         np.fill_diagonal(self._J_day, 0.0)
         self._h_day = Q_day.sum(axis=1) / 2.0
@@ -228,23 +209,15 @@ class PortfolioQUBO:
         c3 = self._c3_eff
         dp = self.delta_p
 
-        # Cost: diagonal term
         Q_tick = np.zeros((N, N))
         np.fill_diagonal(Q_tick, -c1 * np.abs(dp))
 
-        # Delta-neutral penalty: c3 * (sum(sgn(dp_i)*b_i))^2
-        # Let g_i = sgn(dp_i). Expanded: c3 * sum_ij g_i*g_j*b_i*b_j
-        # For i=j: g_i^2 * b_i^2 = b_i (since g_i^2 = 1 for nonzero dp, b_i^2 = b_i)
-        # For i!=j: g_i*g_j * b_i*b_j
         g = np.sign(dp).reshape(-1, 1)
         Q_delta = c3 * (g @ g.T)
-        # Diagonal: g_i^2 = 1 for nonzero dp, 0 for dp=0 (from sign)
-        # But b_i^2 = b_i, so diagonal should be c3 * g_i^2 = c3 (when dp != 0)
         np.fill_diagonal(Q_delta, c3 * (g.ravel() ** 2))
 
         Q_tick = Q_tick + Q_delta
 
-        # Convert to Ising
         self._J_tick = -Q_tick / 2.0
         np.fill_diagonal(self._J_tick, 0.0)
         self._h_tick = Q_tick.sum(axis=1) / 2.0
@@ -269,10 +242,6 @@ class PortfolioQUBO:
             raise ValueError(f"sigma shape {self.sigma.shape} doesn't match N={self.N}")
         self._build_day_components()
 
-    # ------------------------------------------------------------------
-    # QUBO construction and Ising conversion
-    # ------------------------------------------------------------------
-
     def build_qubo(self):
         """
         Construct the full N x N QUBO matrix Q.
@@ -289,15 +258,12 @@ class PortfolioQUBO:
         c3 = self._c3_eff
         dp = self.delta_p
 
-        # Cost term (Eq. 3-4)
         Q_cost = self.sigma.copy()
         np.fill_diagonal(Q_cost, -c1 * np.abs(dp))
 
-        # Cardinality penalty (Eq. 5, term 1): c2 * (sum(b) - Ns)^2
         Q_card = c2 * np.ones((N, N))
         np.fill_diagonal(Q_card, c2 * (1 - 2 * Ns))
 
-        # Delta-neutral penalty (Eq. 5, term 2): c3 * (sum(sgn(dp)*b))^2
         g = np.sign(dp).reshape(-1, 1)
         Q_delta = c3 * (g @ g.T)
         np.fill_diagonal(Q_delta, c3 * (g.ravel() ** 2))
@@ -339,10 +305,6 @@ class PortfolioQUBO:
         h = Q.sum(axis=1) / 2.0
         return J, h
 
-    # ------------------------------------------------------------------
-    # Solver integration
-    # ------------------------------------------------------------------
-
     def solve(self, solver_cls=None, normalization="joint", h_balance=1.0,
               **solver_kwargs):
         """
@@ -377,16 +339,14 @@ class PortfolioQUBO:
             'diagnostics' : dict with h/J ratio and solver info
         """
         if solver_cls is None:
-            from .simulated_bifurcation import BSB
+            from .reference import BSB
             solver_cls = BSB
 
         J, h = self.get_ising()
 
-        # Diagnostics (pre-normalization)
         J_max = float(np.abs(J).max()) if J.size > 0 else 0.0
         h_max = float(np.abs(h).max()) if h.size > 0 else 0.0
 
-        # Normalize J and h for well-conditioned SB dynamics.
         if normalization == "separate":
             J_scale = max(J_max, 1e-10)
             h_scale = max(h_max, 1e-10) * h_balance
@@ -458,7 +418,6 @@ class PortfolioQUBO:
 
         J, h = self.get_ising()
 
-        # Normalize (same logic as solve())
         J_max = float(np.abs(J).max()) if J.size > 0 else 0.0
         h_max = float(np.abs(h).max()) if h.size > 0 else 0.0
 

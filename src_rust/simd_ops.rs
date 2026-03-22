@@ -25,7 +25,6 @@ pub fn simd_sum(a: &ArrayView1<f64>) -> f64 {
     { s.iter().sum() }
 }
 
-// ── ARM NEON — 4 accumulators × 2×f64 = 8 f64/iter ────────────────
 
 #[cfg(target_arch = "aarch64")]
 fn simd_sum_neon(a: &[f64]) -> f64 {
@@ -58,7 +57,6 @@ fn simd_sum_neon(a: &[f64]) -> f64 {
     }
 }
 
-// ── x86_64 AVX2 — 4 accumulators × 4×f64 = 16 f64/iter ────────────
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
@@ -94,11 +92,6 @@ unsafe fn simd_sum_avx2(a: &[f64]) -> f64 {
     result
 }
 
-// ════════════════════════════════════════════════════════════════════
-// SIMD dot products for SB solver
-// ════════════════════════════════════════════════════════════════════
-
-// ── f64 dot product ────────────────────────────────────────────────
 
 #[inline(always)]
 pub fn simd_dot_f64(a: &[f64], b: &[f64]) -> f64 {
@@ -189,7 +182,6 @@ unsafe fn simd_dot_f64_avx2(a: &[f64], b: &[f64]) -> f64 {
     result
 }
 
-// ── f32 dot product ────────────────────────────────────────────────
 
 #[inline(always)]
 pub fn simd_dot_f32(a: &[f32], b: &[f32]) -> f32 {

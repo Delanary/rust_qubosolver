@@ -23,11 +23,11 @@ from pathlib import Path
 import numpy as np
 
 try:
-    from .simulated_bifurcation import BSB, DSB
+    from .reference import BSB, DSB
     from .portfolio import PortfolioQUBO, read_portfolio_instance
     from .generate_benchmarks import generate_market_data, BENCHMARKS, BENCHMARKS_LARGE, BENCHMARKS_SCALED
 except ImportError:
-    from simulated_bifurcation import BSB, DSB
+    from reference import BSB, DSB
     from portfolio import PortfolioQUBO, read_portfolio_instance
     from generate_benchmarks import generate_market_data, BENCHMARKS, BENCHMARKS_LARGE, BENCHMARKS_SCALED
 

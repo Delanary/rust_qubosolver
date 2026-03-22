@@ -3,7 +3,6 @@ use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 use std::ops::{Add, Mul, Neg, Sub};
 
-// ── Float trait ────────────────────────────────────────────────────
 
 pub trait Float:
     Copy + Default + Send + Sync + 'static
@@ -65,7 +64,6 @@ fn signum<T: Float>(x: T) -> T {
     if x > T::ZERO { T::ONE } else if x < T::ZERO { T::NEG_ONE } else { T::ZERO }
 }
 
-// ── Solver types ───────────────────────────────────────────────────
 
 #[derive(Clone, Copy, Debug)]
 pub enum SBVariant {
@@ -79,7 +77,7 @@ pub struct SBConfig {
     pub n_iter: usize,
     pub dt: f64,
     pub delta: f64,
-    pub xi: Option<f64>,
+    pub xi: f64,
     pub seed: u64,
 }
 
@@ -90,7 +88,7 @@ impl Default for SBConfig {
             n_iter: 5000,
             dt: 0.05,
             delta: 1.0,
-            xi: None,
+            xi: 1.0,
             seed: 42,
         }
     }
@@ -101,8 +99,6 @@ pub struct SBResult<T> {
     pub x_final: Vec<T>,
 }
 
-// ── Shared solver state ─────────────────────────────────────────────
-// Factored out so dense/borrowed/sparse solvers share update logic.
 
 pub struct SBState<T: Float> {
     pub n: usize,
@@ -121,19 +117,12 @@ pub struct SBState<T: Float> {
 
 impl<T: Float> SBState<T> {
     /// Create state from Ising parameters (f64) and config.
-    pub fn new(j_f64: &[f64], h_f64: &[f64], n: usize, config: SBConfig) -> Self {
+    /// `config.xi` must be precomputed by the caller.
+    pub fn new(h_f64: &[f64], n: usize, config: SBConfig) -> Self {
         assert_eq!(h_f64.len(), n);
 
         let h: Vec<T> = h_f64.iter().map(|&v| T::from_f64(v)).collect();
-
-        let xi_f64 = config.xi.unwrap_or_else(|| {
-            let j2_sum: f64 = j_f64.iter().map(|v| v * v).sum();
-            if j2_sum > 0.0 {
-                0.5 * ((n as f64 - 1.0).sqrt()) / j2_sum.sqrt()
-            } else {
-                1.0
-            }
-        });
+        let xi_f64 = config.xi;
 
         let dt = T::from_f64(config.dt);
         let delta = T::from_f64(config.delta);
@@ -161,8 +150,6 @@ impl<T: Float> SBState<T> {
     }
 }
 
-// ── Element-wise update functions (Pass 2) ─────────────────────────
-// Shared by all solver variants. jx must already be computed.
 
 /// Scalar BSB update (original). Branchy saturation.
 #[inline(never)]
@@ -283,270 +270,247 @@ fn update_bsb_neon_dispatch(s: &mut SBState<f32>, p_t: f32) {
     );
 }
 
-// ── SBSolver<T> — original solver with owned J ──────────────────────
 
-pub struct SBSolver<T: Float> {
-    j_flat: Vec<T>,  // N×N row-major (owned)
-    pub state: SBState<T>,
+/// Compute xi from dense J (f64, row-major, n×n).
+pub fn compute_xi_dense(j_f64: &[f64], n: usize) -> f64 {
+    let j2_sum: f64 = j_f64.iter().map(|v| v * v).sum();
+    if j2_sum > 0.0 {
+        0.5 * ((n as f64 - 1.0).sqrt()) / j2_sum.sqrt()
+    } else {
+        1.0
+    }
 }
 
-impl<T: Float> SBSolver<T> {
-    pub fn new(j_f64: &[f64], h_f64: &[f64], n: usize, config: SBConfig) -> Self {
-        assert_eq!(j_f64.len(), n * n);
-        let j_flat: Vec<T> = j_f64.iter().map(|&v| T::from_f64(v)).collect();
-        let state = SBState::new(j_f64, h_f64, n, config);
-        SBSolver { j_flat, state }
+/// Compute xi from sparse data values (avoids N×N dense allocation).
+pub fn compute_xi_sparse(data: &[f64], n: usize) -> f64 {
+    let j2_sum: f64 = data.iter().map(|v| v * v).sum();
+    if j2_sum > 0.0 {
+        0.5 * ((n as f64 - 1.0).sqrt()) / j2_sum.sqrt()
+    } else {
+        1.0
     }
+}
 
-    pub fn solve(&mut self) -> SBResult<T> {
-        self.solve_with_cancel(None)
-    }
 
-    pub fn solve_with_cancel(
-        &mut self,
-        cancel: Option<&std::sync::atomic::AtomicBool>,
-    ) -> SBResult<T> {
-        let n_iter = self.state.n_iter;
-        let denom = if n_iter > 1 { (n_iter - 1) as f64 } else { 1.0 };
+/// Trait for computing jx each iteration. Implementors choose the kernel.
+pub trait MatVecProvider {
+    fn compute_jx_bsb(&mut self, state: &mut SBState<f32>);
+    fn compute_jx_dsb(&mut self, state: &mut SBState<f32>);
+}
 
-        match self.state.variant {
-            SBVariant::BSB => {
-                for t in 0..n_iter {
-                    if t & 127 == 0 {
-                        if let Some(c) = cancel {
-                            if c.load(std::sync::atomic::Ordering::Relaxed) { break; }
-                        }
+/// Single solve loop shared by all solver variants.
+pub fn solve_loop(
+    provider: &mut impl MatVecProvider,
+    state: &mut SBState<f32>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> SBResult<f32> {
+    let n_iter = state.n_iter;
+    let denom = if n_iter > 1 { (n_iter - 1) as f64 } else { 1.0 };
+
+    match state.variant {
+        SBVariant::BSB => {
+            for t in 0..n_iter {
+                if t & 127 == 0 {
+                    if let Some(c) = cancel {
+                        if c.load(std::sync::atomic::Ordering::Relaxed) { break; }
                     }
-                    let p_t = T::from_f64(t as f64 / denom);
-                    self.step_bsb(p_t);
                 }
+                let p_t = f32::from_f64(t as f64 / denom);
+                provider.compute_jx_bsb(state);
+                do_update(state, p_t);
             }
-            SBVariant::DSB => {
-                for t in 0..n_iter {
-                    if t & 127 == 0 {
-                        if let Some(c) = cancel {
-                            if c.load(std::sync::atomic::Ordering::Relaxed) { break; }
-                        }
+        }
+        SBVariant::DSB => {
+            for t in 0..n_iter {
+                if t & 127 == 0 {
+                    if let Some(c) = cancel {
+                        if c.load(std::sync::atomic::Ordering::Relaxed) { break; }
                     }
-                    let p_t = T::from_f64(t as f64 / denom);
-                    self.step_dsb(p_t);
                 }
+                let p_t = f32::from_f64(t as f64 / denom);
+                provider.compute_jx_dsb(state);
+                do_update(state, p_t);
             }
         }
-
-        self.state.extract_result()
     }
 
-    #[inline(always)]
-    pub fn step_bsb(&mut self, p_t: T) {
-        let n = self.state.n;
-        T::matvec(&self.j_flat, &self.state.x, &mut self.state.jx, n, n);
-        update_bsb_scalar(&mut self.state, p_t);
-    }
-
-    #[inline(always)]
-    pub fn step_dsb(&mut self, p_t: T) {
-        let n = self.state.n;
-        compute_sign_x(&mut self.state);
-        T::matvec(&self.j_flat, &self.state.sign_x, &mut self.state.jx, n, n);
-        update_dsb_scalar(&mut self.state, p_t);
-    }
-
-    // ── Parallel variants (same as sequential for now; Accelerate is internally threaded)
-    pub fn solve_parallel(&mut self) -> SBResult<T> {
-        let n_iter = self.state.n_iter;
-        let denom = if n_iter > 1 { (n_iter - 1) as f64 } else { 1.0 };
-        match self.state.variant {
-            SBVariant::BSB => {
-                for t in 0..n_iter {
-                    let p_t = T::from_f64(t as f64 / denom);
-                    self.step_bsb(p_t);
-                }
-            }
-            SBVariant::DSB => {
-                for t in 0..n_iter {
-                    let p_t = T::from_f64(t as f64 / denom);
-                    self.step_dsb(p_t);
-                }
-            }
-        }
-        self.state.extract_result()
-    }
-
-    pub fn bench_matvec(&mut self, n_runs: usize) -> f64 {
-        use std::time::Instant;
-        let n = self.state.n;
-        let start = Instant::now();
-        for _ in 0..n_runs {
-            T::matvec(&self.j_flat, &self.state.x, &mut self.state.jx, n, n);
-            std::hint::black_box(self.state.jx[0]);
-        }
-        start.elapsed().as_secs_f64()
-    }
-
-    pub fn bench_matvec_par(&mut self, n_runs: usize) -> f64 {
-        self.bench_matvec(n_runs)
-    }
+    state.extract_result()
 }
 
-// ── SBSolverRef<'a, T> — borrowed J, shared across rayon seeds ────
-
-pub struct SBSolverRef<'a, T: Float> {
-    j_flat: &'a [T],    // borrowed, not owned
-    pub state: SBState<T>,
-}
-
-impl<'a, T: Float> SBSolverRef<'a, T> {
-    /// Create solver with a borrowed J matrix (already converted to type T).
-    /// xi must be precomputed by the caller if j_f64 is not available.
-    pub fn new(j: &'a [T], h_f64: &[f64], n: usize, j_f64_for_xi: &[f64], config: SBConfig) -> Self {
-        assert_eq!(j.len(), n * n);
-        let state = SBState::new(j_f64_for_xi, h_f64, n, config);
-        SBSolverRef { j_flat: j, state }
-    }
-
-    pub fn solve(&mut self) -> SBResult<T> {
-        let n_iter = self.state.n_iter;
-        let denom = if n_iter > 1 { (n_iter - 1) as f64 } else { 1.0 };
-
-        match self.state.variant {
-            SBVariant::BSB => {
-                for t in 0..n_iter {
-                    let p_t = T::from_f64(t as f64 / denom);
-                    let n = self.state.n;
-                    T::matvec(self.j_flat, &self.state.x, &mut self.state.jx, n, n);
-                    update_bsb_scalar(&mut self.state, p_t);
-                }
-            }
-            SBVariant::DSB => {
-                for t in 0..n_iter {
-                    let p_t = T::from_f64(t as f64 / denom);
-                    let n = self.state.n;
-                    compute_sign_x(&mut self.state);
-                    T::matvec(self.j_flat, &self.state.sign_x, &mut self.state.jx, n, n);
-                    update_dsb_scalar(&mut self.state, p_t);
-                }
-            }
-        }
-
-        self.state.extract_result()
-    }
-}
-
-// ── SBSolverSparse<'a, T> — borrowed CSR matrix ────────────────────
-
-pub struct SBSolverSparse<'a, T: Float> {
-    j_csr: &'a crate::sparse::CsrMatrix<T>,
-    pub state: SBState<T>,
-}
-
-impl<'a, T: Float> SBSolverSparse<'a, T> {
-    pub fn new(
-        j_csr: &'a crate::sparse::CsrMatrix<T>,
-        h_f64: &[f64],
-        n: usize,
-        j_f64_for_xi: &[f64],
-        config: SBConfig,
-    ) -> Self {
-        assert_eq!(j_csr.n_rows, n);
-        assert_eq!(j_csr.n_cols, n);
-        let state = SBState::new(j_f64_for_xi, h_f64, n, config);
-        SBSolverSparse { j_csr, state }
-    }
-
-    pub fn solve(&mut self) -> SBResult<T> {
-        let n_iter = self.state.n_iter;
-        let denom = if n_iter > 1 { (n_iter - 1) as f64 } else { 1.0 };
-
-        match self.state.variant {
-            SBVariant::BSB => {
-                for t in 0..n_iter {
-                    let p_t = T::from_f64(t as f64 / denom);
-                    self.j_csr.spmv(&self.state.x, &mut self.state.jx);
-                    update_bsb_scalar(&mut self.state, p_t);
-                }
-            }
-            SBVariant::DSB => {
-                for t in 0..n_iter {
-                    let p_t = T::from_f64(t as f64 / denom);
-                    compute_sign_x(&mut self.state);
-                    self.j_csr.spmv(&self.state.sign_x, &mut self.state.jx);
-                    update_dsb_scalar(&mut self.state, p_t);
-                }
-            }
-        }
-
-        self.state.extract_result()
-    }
-
-    /// Solve using NEON-optimized element-wise update (f32 only on aarch64).
+/// Dispatch element-wise update: NEON on aarch64, scalar otherwise.
+#[inline(always)]
+fn do_update(state: &mut SBState<f32>, p_t: f32) {
     #[cfg(target_arch = "aarch64")]
-    pub fn solve_neon(&mut self) -> SBResult<f32>
-    where
-        T: Into<f32> + From<f32>,
-    {
-        // Only available for f32 solver, handled at call site
-        unimplemented!("solve_neon is specialized via SBSolverSparse<f32>")
+    update_bsb_neon_dispatch(state, p_t);
+    #[cfg(not(target_arch = "aarch64"))]
+    update_bsb_scalar(state, p_t);
+}
+
+
+pub struct DenseOwnedProvider {
+    pub j_flat: Vec<f32>,
+}
+
+impl MatVecProvider for DenseOwnedProvider {
+    fn compute_jx_bsb(&mut self, s: &mut SBState<f32>) {
+        let n = s.n;
+        f32::matvec(&self.j_flat, &s.x, &mut s.jx, n, n);
+    }
+    fn compute_jx_dsb(&mut self, s: &mut SBState<f32>) {
+        let n = s.n;
+        compute_sign_x(s);
+        f32::matvec(&self.j_flat, &s.sign_x, &mut s.jx, n, n);
     }
 }
 
-// Specialized f32 solve with NEON update for SBSolverSparse
-#[cfg(target_arch = "aarch64")]
-impl<'a> SBSolverSparse<'a, f32> {
-    pub fn solve_with_neon_update(&mut self) -> SBResult<f32> {
-        let n_iter = self.state.n_iter;
-        let denom = if n_iter > 1 { (n_iter - 1) as f64 } else { 1.0 };
 
-        match self.state.variant {
-            SBVariant::BSB => {
-                for t in 0..n_iter {
-                    let p_t = f32::from_f64(t as f64 / denom);
-                    // Use NEON-optimized SpMV (spmv_best) instead of scalar
-                    self.j_csr.spmv_best(&self.state.x, &mut self.state.jx);
-                    update_bsb_neon_dispatch(&mut self.state, p_t);
-                }
-            }
-            SBVariant::DSB => {
-                for t in 0..n_iter {
-                    let p_t = f32::from_f64(t as f64 / denom);
-                    compute_sign_x(&mut self.state);
-                    self.j_csr.spmv_best(&self.state.sign_x, &mut self.state.jx);
-                    update_bsb_neon_dispatch(&mut self.state, p_t);
-                }
-            }
+pub struct DenseBorrowedProvider<'a> {
+    pub j_flat: &'a [f32],
+}
+
+impl MatVecProvider for DenseBorrowedProvider<'_> {
+    fn compute_jx_bsb(&mut self, s: &mut SBState<f32>) {
+        let n = s.n;
+        f32::matvec(self.j_flat, &s.x, &mut s.jx, n, n);
+    }
+    fn compute_jx_dsb(&mut self, s: &mut SBState<f32>) {
+        let n = s.n;
+        compute_sign_x(s);
+        f32::matvec(self.j_flat, &s.sign_x, &mut s.jx, n, n);
+    }
+}
+
+
+pub struct CsrProvider<'a> {
+    pub csr: &'a crate::sparse::CsrMatrix<f32>,
+}
+
+impl MatVecProvider for CsrProvider<'_> {
+    fn compute_jx_bsb(&mut self, s: &mut SBState<f32>) {
+        self.csr.spmv_best(&s.x, &mut s.jx);
+    }
+    fn compute_jx_dsb(&mut self, s: &mut SBState<f32>) {
+        self.csr.spmv_sign_best(&s.x, &mut s.jx);
+    }
+}
+
+
+pub struct SellCProvider<'a> {
+    pub sell: &'a crate::sparse::SellCMatrix,
+    pub csr: &'a crate::sparse::CsrMatrix<f32>,
+    pub jx_perm: Vec<f32>,
+    pub prev_sign: Vec<f32>,
+    pub dsb_initialized: bool,
+}
+
+impl<'a> SellCProvider<'a> {
+    pub fn new(
+        sell: &'a crate::sparse::SellCMatrix,
+        csr: &'a crate::sparse::CsrMatrix<f32>,
+    ) -> Self {
+        let n = sell.n_rows;
+        SellCProvider {
+            sell,
+            csr,
+            jx_perm: vec![0.0f32; sell.n_slices * 4],
+            prev_sign: vec![0.0f32; n],
+            dsb_initialized: false,
         }
-
-        self.state.extract_result()
     }
 }
 
-// ── 1-opt local search for MaxCut ────────────────────────────────────
-//
-// After SB converges, greedy 1-opt flips individual spins when it
-// improves the cut. Gain from flipping spin i:
-//   gain_i = -s_i * (J·s)_i
-// If gain_i > 0, flip s_i and incrementally update J·s for neighbors.
-// Cost per pass: O(N + nnz). Typically converges in 2-5 passes.
+impl MatVecProvider for SellCProvider<'_> {
+    fn compute_jx_bsb(&mut self, s: &mut SBState<f32>) {
+        self.sell.spmv_best(&s.x, &mut self.jx_perm);
+        self.sell.unpermute_into(&self.jx_perm, &mut s.jx);
+    }
 
-/// Greedy 1-opt local search for MaxCut on a sparse graph (CSR format).
-/// Improves `spins` in-place. Returns the total number of flips made.
-pub fn local_search_1opt_sparse(
+    fn compute_jx_dsb(&mut self, s: &mut SBState<f32>) {
+        if !self.dsb_initialized {
+            self.sell.spmv_sign_best(&s.x, &mut self.jx_perm);
+            self.sell.unpermute_into(&self.jx_perm, &mut s.jx);
+            for i in 0..s.n {
+                self.prev_sign[i] = if s.x[i] >= 0.0 { 1.0 } else { -1.0 };
+            }
+            self.dsb_initialized = true;
+        } else {
+            incremental_dsb_update(self.csr, &s.x, &mut s.jx, &mut self.prev_sign);
+        }
+    }
+}
+
+/// Incremental DSB jx update: detect sign flips and apply sparse corrections.
+/// For each spin j where sign(x[j]) != prev_sign[j]:
+///   delta = new_sign - old_sign = 2 * new_sign (since old = -new)
+///   jx[i] += J[j,i] * delta  for all neighbors i of j
+/// Since J is symmetric (CSR row j = column j of J).
+#[inline(never)]
+fn incremental_dsb_update(
+    csr: &crate::sparse::CsrMatrix<f32>,
+    x: &[f32],
+    jx: &mut [f32],
+    prev_sign: &mut [f32],
+) {
+    let n = x.len();
+    for j in 0..n {
+        let new_sign = if x[j] >= 0.0 { 1.0f32 } else { -1.0f32 };
+        if new_sign != prev_sign[j] {
+            let delta = 2.0 * new_sign;
+            let start = csr.row_ptr[j] as usize;
+            let end = csr.row_ptr[j + 1] as usize;
+            for k in start..end {
+                let i = csr.col_idx[k] as usize;
+                jx[i] += csr.values[k] * delta;
+            }
+            prev_sign[j] = new_sign;
+        }
+    }
+}
+
+
+/// Compute Ising energy from spins using the normalized CSR matrix.
+/// h may be empty (treated as zero).
+pub fn ising_energy_sparse(
+    csr: &crate::sparse::CsrMatrix<f32>,
+    spins: &[f32],
+    h: &[f32],
+) -> f64 {
+    let n = spins.len();
+    let has_h = h.len() == n;
+
+    let mut js = vec![0.0f32; n];
+    csr.spmv_best(spins, &mut js);
+
+    let st_js: f64 = spins.iter().zip(js.iter())
+        .map(|(&s, &v)| s as f64 * v as f64).sum();
+
+    let ht_s: f64 = if has_h {
+        h.iter().zip(spins.iter())
+            .map(|(&hi, &si)| hi as f64 * si as f64).sum()
+    } else {
+        0.0
+    };
+
+    -st_js + ht_s
+}
+
+
+/// Greedy 1-opt + neighborhood 2-opt local search on a sparse Ising problem.
+/// `h` may be empty (treated as zero). Improves `spins` in-place.
+/// Returns total number of individual spin flips.
+pub fn local_search_sparse(
     csr: &crate::sparse::CsrMatrix<f32>,
     spins: &mut [f32],
+    h: &[f32],
     max_passes: usize,
 ) -> usize {
     let n = spins.len();
+    let has_h = h.len() == n;
 
-    // Ensure all spins are ±1 (signum may produce 0 for x ≈ 0)
     for i in 0..n {
-        if spins[i] >= 0.0 {
-            spins[i] = 1.0;
-        } else {
-            spins[i] = -1.0;
-        }
+        if spins[i] >= 0.0 { spins[i] = 1.0; } else { spins[i] = -1.0; }
     }
 
-    // Compute initial Js = J * spins
     let mut js = vec![0.0f32; n];
     csr.spmv_best(spins, &mut js);
 
@@ -554,62 +518,184 @@ pub fn local_search_1opt_sparse(
 
     for _pass in 0..max_passes {
         let mut flips = 0;
-
         for i in 0..n {
-            let gain = -spins[i] * js[i];
+            let h_i = if has_h { h[i] } else { 0.0 };
+            let gain = -2.0 * spins[i] * (js[i] - h_i);
             if gain > 0.0 {
                 let old_spin = spins[i];
                 spins[i] = -old_spin;
-
-                // Incrementally update Js for all neighbors of i.
-                // Since J is symmetric, J[j,i] = J[i,j] = csr.values[k].
                 let start = csr.row_ptr[i] as usize;
                 let end = csr.row_ptr[i + 1] as usize;
                 for k in start..end {
                     let j = csr.col_idx[k] as usize;
                     js[j] += csr.values[k] * (-2.0 * old_spin);
                 }
-
                 flips += 1;
             }
         }
-
         total_flips += flips;
-        if flips == 0 {
-            break;
+        if flips == 0 { break; }
+    }
+
+    for _pass in 0..max_passes {
+        let mut flips = 0;
+        for i in 0..n {
+            let h_i = if has_h { h[i] } else { 0.0 };
+            let start = csr.row_ptr[i] as usize;
+            let end = csr.row_ptr[i + 1] as usize;
+            for k in start..end {
+                let j = csr.col_idx[k] as usize;
+                if j <= i { continue; } // each pair once
+
+                let h_j = if has_h { h[j] } else { 0.0 };
+                let gain_i = -2.0 * spins[i] * (js[i] - h_i);
+                let gain_j = -2.0 * spins[j] * (js[j] - h_j);
+                let correction = 4.0 * csr.values[k] * spins[i] * spins[j];
+                let gain = gain_i + gain_j + correction;
+
+                if gain > 0.0 {
+                    let old_si = spins[i];
+                    let old_sj = spins[j];
+                    spins[i] = -old_si;
+                    spins[j] = -old_sj;
+
+                    let si_start = csr.row_ptr[i] as usize;
+                    let si_end = csr.row_ptr[i + 1] as usize;
+                    for kk in si_start..si_end {
+                        let nb = csr.col_idx[kk] as usize;
+                        js[nb] += csr.values[kk] * (-2.0 * old_si);
+                    }
+                    let sj_start = csr.row_ptr[j] as usize;
+                    let sj_end = csr.row_ptr[j + 1] as usize;
+                    for kk in sj_start..sj_end {
+                        let nb = csr.col_idx[kk] as usize;
+                        js[nb] += csr.values[kk] * (-2.0 * old_sj);
+                    }
+
+                    flips += 1;
+                }
+            }
         }
+        total_flips += flips * 2; // each 2-opt flip = 2 spin flips
+        if flips == 0 { break; }
     }
 
     total_flips
 }
 
-// Also add NEON solve for SBSolverRef<f32> (dense + NEON update)
-#[cfg(target_arch = "aarch64")]
-impl<'a> SBSolverRef<'a, f32> {
-    pub fn solve_with_neon_update(&mut self) -> SBResult<f32> {
-        let n_iter = self.state.n_iter;
-        let denom = if n_iter > 1 { (n_iter - 1) as f64 } else { 1.0 };
+/// Backward-compatible wrapper: 1-opt + 2-opt with h=0.
+pub fn local_search_1opt_sparse(
+    csr: &crate::sparse::CsrMatrix<f32>,
+    spins: &mut [f32],
+    max_passes: usize,
+) -> usize {
+    local_search_sparse(csr, spins, &[], max_passes)
+}
 
-        match self.state.variant {
-            SBVariant::BSB => {
-                for t in 0..n_iter {
-                    let p_t = f32::from_f64(t as f64 / denom);
-                    let n = self.state.n;
-                    f32::matvec(self.j_flat, &self.state.x, &mut self.state.jx, n, n);
-                    update_bsb_neon_dispatch(&mut self.state, p_t);
+
+pub fn ising_energy_dense(
+    j_flat: &[f32],
+    spins: &[f32],
+    h: &[f32],
+    n: usize,
+) -> f64 {
+    let has_h = h.len() == n;
+    let mut js = vec![0.0f32; n];
+    f32::matvec(j_flat, spins, &mut js, n, n);
+
+    let st_js: f64 = spins.iter().zip(js.iter())
+        .map(|(&s, &v)| s as f64 * v as f64).sum();
+
+    let ht_s: f64 = if has_h {
+        h.iter().zip(spins.iter())
+            .map(|(&hi, &si)| hi as f64 * si as f64).sum()
+    } else {
+        0.0
+    };
+
+    -st_js + ht_s
+}
+
+
+/// Greedy 1-opt + neighborhood 2-opt local search on a dense Ising problem.
+/// `h` may be empty (treated as zero). Improves `spins` in-place.
+pub fn local_search_dense(
+    j_flat: &[f32],
+    spins: &mut [f32],
+    h: &[f32],
+    n: usize,
+    max_passes: usize,
+) -> usize {
+    let has_h = h.len() == n;
+
+    for i in 0..n {
+        if spins[i] >= 0.0 { spins[i] = 1.0; } else { spins[i] = -1.0; }
+    }
+
+    let mut js = vec![0.0f32; n];
+    f32::matvec(j_flat, spins, &mut js, n, n);
+
+    let mut total_flips = 0;
+
+    // 1-opt
+    for _pass in 0..max_passes {
+        let mut flips = 0;
+        for i in 0..n {
+            let h_i = if has_h { h[i] } else { 0.0 };
+            let gain = -2.0 * spins[i] * (js[i] - h_i);
+            if gain > 0.0 {
+                let old_spin = spins[i];
+                spins[i] = -old_spin;
+                let delta = -2.0 * old_spin;
+                let row = &j_flat[i * n..(i + 1) * n];
+                for j in 0..n {
+                    js[j] += row[j] * delta;
                 }
+                flips += 1;
             }
-            SBVariant::DSB => {
-                for t in 0..n_iter {
-                    let p_t = f32::from_f64(t as f64 / denom);
-                    let n = self.state.n;
-                    compute_sign_x(&mut self.state);
-                    f32::matvec(self.j_flat, &self.state.sign_x, &mut self.state.jx, n, n);
-                    update_bsb_neon_dispatch(&mut self.state, p_t);
+        }
+        total_flips += flips;
+        if flips == 0 { break; }
+    }
+
+    // 2-opt
+    for _pass in 0..max_passes {
+        let mut flips = 0;
+        for i in 0..n {
+            let h_i = if has_h { h[i] } else { 0.0 };
+            for j in (i + 1)..n {
+                let h_j = if has_h { h[j] } else { 0.0 };
+                let gain_i = -2.0 * spins[i] * (js[i] - h_i);
+                let gain_j = -2.0 * spins[j] * (js[j] - h_j);
+                let j_ij = j_flat[i * n + j];
+                let correction = 4.0 * j_ij * spins[i] * spins[j];
+                let gain = gain_i + gain_j + correction;
+
+                if gain > 0.0 {
+                    let old_si = spins[i];
+                    let old_sj = spins[j];
+                    spins[i] = -old_si;
+                    spins[j] = -old_sj;
+
+                    let delta_i = -2.0 * old_si;
+                    let row_i = &j_flat[i * n..(i + 1) * n];
+                    for k in 0..n {
+                        js[k] += row_i[k] * delta_i;
+                    }
+                    let delta_j = -2.0 * old_sj;
+                    let row_j = &j_flat[j * n..(j + 1) * n];
+                    for k in 0..n {
+                        js[k] += row_j[k] * delta_j;
+                    }
+
+                    flips += 1;
                 }
             }
         }
-
-        self.state.extract_result()
+        total_flips += flips * 2;
+        if flips == 0 { break; }
     }
+
+    total_flips
 }
+

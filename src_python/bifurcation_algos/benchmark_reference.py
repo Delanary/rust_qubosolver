@@ -1,5 +1,5 @@
 """
-Reference benchmark data from published sources for Gset MaxCut comparison.
+Reference benchmark data and visualization for Gset MaxCut comparison.
 
 Sources:
   1. Toshiba SBM — Medium article (Oct 2025) by Yoshiki Matsuda
@@ -15,7 +15,7 @@ Sources:
      G63 record: 27,047 (GPU, 8-24h on NVIDIA RTX A6000)
 """
 
-# ── Toshiba SBM results (from Medium article table) ────────────────────
+import numpy as np
 
 TOSHIBA_SBM = {
     # instance: (node, edge, weight, type, target, time_sec, result, diff)
@@ -94,8 +94,6 @@ TOSHIBA_SBM = {
 TOSHIBA_FIELDS = ("node", "edge", "weight", "type", "target", "time_sec", "result", "diff")
 
 
-# ── Arxiv 2507.22117 Table 4: DAv2, DAv3, QIS3 on 16 Gset instances ───
-
 ARXIV_2507 = {
     # instance: {solver: (cut, time_sec)}
     "G1":  {"QIS3": (11624, None), "DAv2": (11624,  9.864), "DAv3": (11624, 10.995), "limit": 10},
@@ -116,9 +114,6 @@ ARXIV_2507 = {
     "G72": {"QIS3": ( 6916, None), "DAv2":  None,           "DAv3": ( 6728,  9.029), "limit":  4},
 }
 
-
-# ── Updated best-known values (max across all sources) ─────────────────
-# Includes: Toshiba targets, arxiv papers, BLS/GES/MOH literature
 
 BEST_KNOWN_UPDATED = {
     "G63": 27047,  # arxiv 2510.21105 (GPU, 8-24h)
@@ -166,14 +161,17 @@ def compare_results(our_results, reference="toshiba"):
             ref = ARXIV_2507[name]
             best_ref = 0
             best_solver = None
+            best_time = None
             for solver in ["QIS3", "DAv2", "DAv3"]:
                 if solver in ref and ref[solver] is not None:
-                    cut, _ = ref[solver]
+                    cut, t = ref[solver]
                     if cut > best_ref:
                         best_ref = cut
                         best_solver = solver
+                        best_time = t
             row["ref_cut"] = best_ref
             row["ref_solver"] = best_solver
+            row["ref_time"] = best_time
             row["vs_ref"] = r["result"] - best_ref
 
         comparisons.append(row)
@@ -205,15 +203,178 @@ def print_comparison(our_results, reference="toshiba"):
     elif reference == "arxiv":
         print(f"{'inst':>4s}  {'N':>5s}  "
               f"{'ours':>6s} {'t_us':>6s}  "
-              f"{'best_DA':>7s} {'solver':>6s}  "
+              f"{'best_DA':>7s} {'t_DA':>6s} {'solver':>6s}  "
               f"{'vs_DA':>6s}")
-        print("-" * 52)
+        print("-" * 62)
         for c in sorted(comps, key=lambda x: int(x["instance"][1:])):
             if "ref_cut" not in c:
                 continue
             vs = c.get("vs_ref")
             vs_str = f"{vs:+d}" if vs is not None else "?"
+            ref_time = c.get("ref_time")
+            ref_time_str = f"{ref_time:5.1f}" if ref_time is not None else "    ?"
             print(f"{c['instance']:>4s}  {c['N']:>5d}  "
                   f"{c['our_cut']:>6d} {c['our_time']:>5.1f}s  "
-                  f"{c['ref_cut']:>7d} {c.get('ref_solver', '?'):>6s}  "
+                  f"{c['ref_cut']:>7d} {ref_time_str}s {c.get('ref_solver', '?'):>6s}  "
                   f"{vs_str:>6s}")
+
+
+def _ensure_ax(ax, figsize=(12, 5)):
+    import matplotlib.pyplot as plt
+    if ax is None:
+        _, ax = plt.subplots(figsize=figsize)
+    return ax
+
+
+def plot_cut_comparison(our_results, reference="toshiba", ax=None):
+    """Grouped bar chart: our cut vs reference cut per instance."""
+    import matplotlib.pyplot as plt
+
+    comps = compare_results(our_results, reference)
+    matched = [c for c in comps if "ref_cut" in c]
+    matched.sort(key=lambda x: int(x["instance"][1:]))
+
+    if not matched:
+        return
+
+    ax = _ensure_ax(ax, figsize=(max(12, len(matched) * 0.5), 5))
+    labels = [c["instance"] for c in matched]
+    our = [c["our_cut"] for c in matched]
+    ref = [c["ref_cut"] for c in matched]
+    x = np.arange(len(labels))
+    w = 0.35
+
+    colors_our = []
+    for c in matched:
+        vs = c.get("vs_ref", 0)
+        if vs > 0:
+            colors_our.append("#2ecc71")  # green — we win
+        elif vs < 0:
+            colors_our.append("#e74c3c")  # red — we lose
+        else:
+            colors_our.append("#95a5a6")  # gray — tie
+
+    ax.bar(x - w / 2, our, w, color=colors_our, label="Ours", edgecolor="white")
+    ax.bar(x + w / 2, ref, w, color="#3498db", alpha=0.6, label=reference.title(), edgecolor="white")
+    ax.set_xticks(x)
+    ax.set_xticklabels(labels, rotation=60, ha="right", fontsize=7)
+    ax.set_ylabel("Cut value")
+    ax.set_title(f"Cut comparison: Ours vs {reference.title()}")
+    ax.legend()
+    plt.tight_layout()
+    return ax
+
+
+def plot_time_comparison(our_results, reference="toshiba", ax=None):
+    """Scatter plot: our time vs reference time with parity diagonal."""
+    import matplotlib.pyplot as plt
+
+    comps = compare_results(our_results, reference)
+    matched = [c for c in comps if "ref_time" in c and c["ref_time"] is not None]
+
+    if not matched:
+        return
+
+    ax = _ensure_ax(ax, figsize=(7, 7))
+    our_t = [c["our_time"] for c in matched]
+    ref_t = [c["ref_time"] for c in matched]
+
+    for c, ot, rt in zip(matched, our_t, ref_t):
+        vs = c.get("vs_ref", 0)
+        color = "#2ecc71" if vs > 0 else "#e74c3c" if vs < 0 else "#95a5a6"
+        ax.scatter(ot, rt, c=color, s=40, zorder=3)
+        ax.annotate(c["instance"], (ot, rt), fontsize=6, alpha=0.7,
+                    xytext=(3, 3), textcoords="offset points")
+
+    lo = min(min(our_t), min(ref_t)) * 0.5
+    hi = max(max(our_t), max(ref_t)) * 1.5
+    ax.plot([lo, hi], [lo, hi], "--", color="gray", alpha=0.5, label="Parity")
+    ax.set_xscale("log")
+    ax.set_yscale("log")
+    ax.set_xlabel("Our time (s)")
+    ax.set_ylabel(f"{reference.title()} time (s)")
+    ax.set_title(f"Time comparison: Ours vs {reference.title()}")
+    ax.legend()
+    plt.tight_layout()
+    return ax
+
+
+def plot_speedup(our_results, reference="toshiba", ax=None):
+    """Bar chart of ref_time / our_time per instance."""
+    import matplotlib.pyplot as plt
+
+    comps = compare_results(our_results, reference)
+    matched = [c for c in comps if "ref_time" in c
+               and c["ref_time"] is not None and c["our_time"] > 0]
+    matched.sort(key=lambda x: int(x["instance"][1:]))
+
+    if not matched:
+        return
+
+    ax = _ensure_ax(ax, figsize=(max(12, len(matched) * 0.4), 5))
+    labels = [c["instance"] for c in matched]
+    speedups = [c["ref_time"] / c["our_time"] for c in matched]
+    colors = ["#2ecc71" if s > 1 else "#e74c3c" for s in speedups]
+
+    ax.bar(range(len(labels)), speedups, color=colors, edgecolor="white")
+    ax.axhline(1.0, color="gray", ls="--", lw=1, label="Parity")
+    ax.set_xticks(range(len(labels)))
+    ax.set_xticklabels(labels, rotation=60, ha="right", fontsize=7)
+    ax.set_ylabel("Speedup (ref_time / our_time)")
+    ax.set_yscale("log")
+    ax.set_title(f"Speedup vs {reference.title()} (>1 = we are faster)")
+    ax.legend()
+    plt.tight_layout()
+    return ax
+
+
+def plot_gap_distribution(our_results, ax=None):
+    """Histogram of gap to best-known (diff) across all instances."""
+    import matplotlib.pyplot as plt
+
+    diffs = [r["diff"] for r in our_results if r.get("diff") is not None]
+    if not diffs:
+        return
+
+    ax = _ensure_ax(ax, figsize=(8, 4))
+    ax.hist(diffs, bins=max(5, min(30, len(set(diffs)))),
+            color="steelblue", alpha=0.8, edgecolor="white")
+    perfect = sum(1 for d in diffs if d == 0)
+    ax.axvline(0, color="green", ls="--", lw=1.5, label=f"Perfect ({perfect}/{len(diffs)})")
+    ax.set_xlabel("Gap to best-known")
+    ax.set_ylabel("Count")
+    ax.set_title("Distribution of gap to best-known target")
+    ax.legend()
+    plt.tight_layout()
+    return ax
+
+
+def plot_scaling(our_results, ax=None):
+    """Log-log scatter of N vs solve time."""
+    import matplotlib.pyplot as plt
+
+    data = [(r["node"], r["time_sec"]) for r in our_results if r["time_sec"] > 0]
+    if not data:
+        return
+
+    ax = _ensure_ax(ax, figsize=(8, 5))
+    ns, ts = zip(*data)
+
+    ax.scatter(ns, ts, c="steelblue", s=30, alpha=0.7, zorder=3)
+    ax.set_xscale("log")
+    ax.set_yscale("log")
+    ax.set_xlabel("N (nodes)")
+    ax.set_ylabel("Time (s)")
+    ax.set_title("Solve time vs problem size")
+
+    # Fit scaling exponent
+    log_n = np.log(np.array(ns, dtype=float))
+    log_t = np.log(np.array(ts, dtype=float))
+    coeffs = np.polyfit(log_n, log_t, 1)
+    n_fit = np.linspace(min(ns), max(ns), 100)
+    t_fit = np.exp(np.polyval(coeffs, np.log(n_fit)))
+    ax.plot(n_fit, t_fit, "--", color="orange", alpha=0.7,
+            label=f"Fit: T ~ N^{coeffs[0]:.2f}")
+    ax.legend()
+    plt.tight_layout()
+    return ax

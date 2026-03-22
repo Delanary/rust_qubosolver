@@ -15,7 +15,6 @@ use std::time::Instant;
 use _core::accelerate::{matvec_f32_sgemm, matvec_f32_sgemv, matvec_f32_simd};
 use _core::sb_solver::update_bsb_neon_f32;
 
-// ── P-core pinning (macOS aarch64) ─────────────────────────────────
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn pin_to_pcore() {
@@ -31,7 +30,6 @@ fn pin_to_pcore() {
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 fn pin_to_pcore() {}
 
-// ── Statistics helpers ─────────────────────────────────────────────
 
 fn percentile(sorted: &[f64], p: f64) -> f64 {
     if sorted.is_empty() {
@@ -92,7 +90,6 @@ fn print_ratio_stats(label: &str, ratios: &[f64]) {
     );
 }
 
-// ── Main ───────────────────────────────────────────────────────────
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -102,7 +99,6 @@ fn main() {
 
     pin_to_pcore();
 
-    // Deterministic pseudo-random fill
     let j: Vec<f32> = (0..n * n)
         .map(|i| {
             let h = ((i as u64).wrapping_mul(2654435761) ^ 0xdeadbeef) as f32;
@@ -117,7 +113,6 @@ fn main() {
         .collect();
     let mut y = vec![0.0f32; n];
 
-    // Pre-fault all pages
     for v in &j {
         black_box(*v);
     }
@@ -136,7 +131,6 @@ fn main() {
     eprintln!("Matrix: {:.1} KB", (n * n * 4) as f64 / 1024.0);
     eprintln!();
 
-    // ── Extended warmup ────────────────────────────────────────────
     eprintln!("Warming up (2000 iters each kernel)...");
     for _ in 0..2000 {
         matvec_f32_sgemv(&j, &x, &mut y, n, n);
@@ -151,7 +145,6 @@ fn main() {
         black_box(&y);
     }
 
-    // ── Interleaved A/B rounds ─────────────────────────────────────
     let mut times_sgemv = Vec::with_capacity(rounds);
     let mut times_sgemm = Vec::with_capacity(rounds);
     let mut times_simd = Vec::with_capacity(rounds);
@@ -186,14 +179,12 @@ fn main() {
         times_simd.push(t_simd / k as f64 * 1e6);
     }
 
-    // ── Per-kernel statistics ──────────────────────────────────────
     eprintln!("--- Per-kernel latency (us/matvec) ---");
     print_stats("sgemv", &times_sgemv);
     print_stats("sgemm", &times_sgemm);
     print_stats("simd", &times_simd);
     eprintln!();
 
-    // GFLOP/s from median
     let median_sgemv_us = {
         let mut s = times_sgemv.clone();
         s.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -225,7 +216,6 @@ fn main() {
     );
     eprintln!();
 
-    // ── Paired ratios ──────────────────────────────────────────────
     let ratios_sgemv_sgemm: Vec<f64> = times_sgemv
         .iter()
         .zip(times_sgemm.iter())
@@ -243,10 +233,8 @@ fn main() {
     print_ratio_stats("sgemv/simd", &ratios_sgemv_simd);
     eprintln!();
 
-    // ── Update kernel benchmark ────────────────────────────────────
     eprintln!("--- update_bsb_neon_f32 benchmark ---");
 
-    // Setup state vectors for the update kernel
     let mut ux: Vec<f32> = (0..n)
         .map(|i| (i as f32 / n as f32) * 2.0 - 1.0)
         .collect();
@@ -261,7 +249,6 @@ fn main() {
     let pump_coeff = 0.01f32;
     let dt_delta = 0.05f32;
 
-    // Warmup
     for _ in 0..2000 {
         update_bsb_neon_f32(&mut ux, &mut uy, &ujx, &uh, dt_xi, pump_coeff, dt_delta, n);
         black_box(&ux);
@@ -272,7 +259,6 @@ fn main() {
     let mut times_update = Vec::with_capacity(update_rounds);
 
     for _ in 0..update_rounds {
-        // Re-init to prevent saturation from making all updates trivial
         for i in 0..n {
             ux[i] = (i as f32 / n as f32) * 2.0 - 1.0;
             uy[i] = ((i as f32).sin()) * 0.1;

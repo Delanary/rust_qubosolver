@@ -1,159 +1,97 @@
-# Simulated Bifurcation for Portfolio Optimization
+# Simulated Bifurcation for Combinatorial Optimization
 
-Python/Rust implementation of the Simulated Bifurcation (SB) algorithm for
-combinatorial optimization, with a QUBO formulation for portfolio stock selection
-based on [Tatsumura et al. (2023)](https://arxiv.org/abs/2307.06339).
+Rust+Python implementation of the Simulated Bifurcation algorithm (BSB/DSB) for
+MaxCut and portfolio optimization (QUBO). Competes with Toshiba SBM (FPGA) and
+Fujitsu Digital Annealer on the standard Gset benchmark suite.
 
-## Execution flow
+## Results
 
-### 1. Problem setup (one-time)
+Sample from the full 69-instance Gset benchmark (DSB, 10s timeout, 6 P-cores):
 
-```
-delta_p, sigma  -->  PortfolioQUBO  -->  J (NxN), h (Nx1)  -->  normalize  -->  BSB/DSB solver
-   market data        QUBO build        Ising conversion       J/h scaling       SB dynamics
-```
+| Instance | N | Result | Target | Diff | Time | vs Toshiba SBM |
+|----------|------:|-------:|-------:|-----:|-----:|:--------------:|
+| G1 | 800 | 11624 | 11624 | 0 | 0.09s | tie |
+| G14 | 800 | 3062 | 3064 | 2 | 9.67s | -1 |
+| G15 | 800 | 3050 | 3050 | 0 | 0.73s | tie |
+| G22 | 2000 | 13358 | 13359 | 1 | 9.60s | -1 |
+| G49 | 3000 | 6000 | 6000 | 0 | 0.09s | tie |
+| G50 | 3000 | 5880 | 5880 | 0 | 0.10s | tie |
+| G55 | 5000 | 10288 | 10299 | 11 | 6.66s | -1 |
+| G70 | 10000 | 9551 | 9591 | 40 | 9.62s | **+29** |
+| G81 | 20000 | 13942 | 14060 | 118 | 6.51s | n/a |
 
-**`PortfolioQUBO`** constructs a QUBO matrix Q from three components, then converts
-to Ising form (J coupling matrix + h bias vector):
+Toshiba SBM runs on dedicated FPGA hardware with 10s timeout. Our solver runs
+on Apple Silicon (M-series CPU, software only) with the same 10s budget.
 
-| Component | Formula | Purpose |
-|---|---|---|
-| Q_cost | diag: `-c1*\|dp_i\|`, off-diag: `sigma_{i,j}` | Maximize returns, minimize correlations |
-| Q_card | `c2 * (sum(b) - Ns)^2` expanded | Select exactly Ns stocks |
-| Q_delta | `c3 * (sum(sgn(dp)*b))^2` expanded | Balance longs and shorts |
+On the largest instances (N=10000+), we **outperform Toshiba SBM** thanks to
+sparse CSR matrix operations that avoid O(N^2) memory bottlenecks.
 
-The QUBO decomposes into **day components** (from sigma, recomputed daily) and
-**tick components** (from delta_p, recomputed per price tick). On a tick update,
-only the O(N) tick part is rebuilt instead of the full O(N^2) matrix.
+## Key features
 
-### 2. Normalization
+- **Rust core** with PyO3 bindings — no Python overhead in the hot loop
+- **BSB and DSB** variants (Ballistic / Discrete Simulated Bifurcation)
+- **Sparse CSR + SELL-C** matrix formats with NEON SIMD kernels
+- **Heterogeneous per-core strategies** — each core explores different dt/n_iter,
+  converges via shared best-energy feedback
+- **1-opt + 2-opt local search** post-processing
+- **P-core pinning** — macOS QoS-based thread affinity for performance cores
+- **Rayon parallelism** — independent seeds across P-cores
+- **Portfolio optimization** — QUBO formulation with day/tick separation,
+  penalty scaling, and brute-force verification
 
-The portfolio QUBO produces a bias vector h that is much larger than J (due to
-cardinality penalty terms scaling as c2*N). Without normalization, h dwarfs the
-coupling and all spins collapse to the same state.
+## Installation
 
-```python
-scale = max(|J|_max, |h|_max)
-J_norm, h_norm = J / scale, h / scale
-```
-
-This preserves the ground state while keeping the SB dynamics well-conditioned.
-The xi parameter is computed from J alone: `xi = 0.5 * sqrt(N-1) / ||J||_F`.
-
-### 3. BSB inner loop (hot path)
-
-The Ballistic SB update per step:
-
-```
-y  +=  dt * [ -(delta - p(t)) * x  +  xi * (J @ x - h) ]     # momentum
-x  +=  dt * delta * y                                          # position
-clip |x_i| > 1:  x_i = sign(x_i),  y_i = 0                   # saturation
+```bash
+uv sync
+make dev   # builds Rust extension via maturin develop --release
 ```
 
-This runs for `n_iter` steps (300 in the paper, 5000 in our defaults).
+Requires Rust toolchain (`rustup`) and Python 3.9+.
 
-## Performance profile (N=128, one BSB step)
+## Notebooks
 
-Total: **~6.4 us/step** on Apple M-series CPU (Python/NumPy).
-
-```
-  Operation                                     Time     %    Notes
-  ─────────────────────────────────────────────────────────────────────
-  J @ x  (BLAS dgemv, 128x128 * 128x1)        1.88 us  29%  Irreducible. Actual compute.
-  Jx -= h                                      0.26 us   4%  NumPy dispatch overhead >> work
-  Jx *= dt_xi                                  0.36 us   6%  NumPy dispatch overhead >> work
-  (dt*(delta-p[t])) * x                        0.51 us   8%  Scalar * array, allocates temp
-  Jx -= pump_term                              0.26 us   4%  NumPy dispatch overhead >> work
-  y += Jx                                      0.28 us   4%  NumPy dispatch overhead >> work
-  x += dt_delta * y                            0.64 us  10%  Scalar * array + in-place add
-  np.abs(x) > 1.0                              0.68 us  11%  abs + comparison, allocates mask
-  mask.any() + conditional clip                0.66 us  10%  Branch check + fancy indexing
-  Python loop + method dispatch                0.18 us   3%  Negligible
-  ─────────────────────────────────────────────────────────────────────
-  Unaccounted (cache effects, measurement)     0.69 us  11%
-```
-
-### Where the overhead is
-
-For N=128, the arrays are **1 KB** (128 * 8 bytes). At this size, the actual
-SIMD arithmetic takes nanoseconds, but **each NumPy call costs ~0.3 us of
-fixed overhead** (Python-to-C dispatch, dtype checking, output allocation).
-With ~11 NumPy calls per step, that is **~3.3 us of call overhead vs ~1.9 us
-of actual math**.
-
-```
-  NumPy dispatch overhead:  ~3.3 us  (52%)   <-- dominant cost
-  BLAS matmul (actual):     ~1.9 us  (29%)   <-- irreducible compute
-  Mask/clip logic:          ~1.3 us  (20%)   <-- abs, comparison, fancy indexing
-```
-
-### Optimizations applied
-
-| Optimization | Before | After | Speedup |
-|---|---|---|---|
-| Sparse to dense J (auto-detect) | 15.1 us/step (csr_matrix.dot) | 1.9 us/step (BLAS @) | 8x |
-| Fused in-place ops (no temporaries) | 22.3 us/step total | 6.3 us/step total | 3.5x |
-| Mask-based clip vs np.where | 2.4 us (2x np.where) | 1.3 us (mask + assign) | 1.8x |
-
-### Comparison with paper's FPGA
-
-| | FPGA (Tatsumura 2023) | Python (this repo) | Ratio |
-|---|---|---|---|
-| Per-step time | 0.53 us | 6.3 us | 12x |
-| 300-step run | 162 us | 2.2 ms | 14x |
-| Clock | 208 MHz, 110 cycles/step | ~GHz, but 11 Python-to-C calls | |
-| Precision | 32-bit float | 64-bit float | |
-
-The remaining 12x gap per step is the cost of Python/NumPy dispatch overhead
-on small arrays. Eliminating it requires moving the inner loop to a compiled
-language (Rust via PyO3, or C via Cython/numba) to collapse the 11 per-step
-Python-to-C transitions into a single function call.
+- **[gset_benchmark.ipynb](notebooks/gset_benchmark.ipynb)** — Full MaxCut benchmark on 69 Gset instances, comparison tables against Toshiba SBM and Fujitsu Digital Annealer
+- **[portfolio.ipynb](notebooks/portfolio.ipynb)** — Portfolio stock selection via QUBO: brute-force verification, solver comparison, penalty scaling analysis
+- **[portfolio_rust.ipynb](notebooks/portfolio_rust.ipynb)** — Rust solver tiers on portfolio QUBO: dense parallel, sparse + local search, heterogeneous adaptive, large-instance scaling
 
 ## Project structure
 
 ```
+src_rust/
+  lib.rs             PyO3 bindings, P-core thread pool, heterogeneous solver
+  sb_solver.rs       SB core: Float trait, solve loop, NEON update kernels,
+                     local search (1-opt + 2-opt), Ising energy evaluation
+  sparse.rs          CSR matrix, SELL-C matrix, SpMV kernels (scalar + NEON),
+                     fused sign-SpMV for DSB, bitmask SpMV
+  accelerate.rs      Dense matvec via Apple Accelerate (sgemv, sgemm, SIMD)
+  simd_ops.rs        SIMD sum and dot product (NEON aarch64, AVX2 x86_64)
+  bin/bench_hwc.rs   Hardware benchmark for dense matvec kernels
+
 src_python/bifurcation_algos/
-  simulated_bifurcation.py   # BSB/DSB solvers, Gset utilities
-  portfolio.py               # QUBO formulation, file I/O, brute-force solver
-  run_portfolio.py           # CLI entrypoint for portfolio experiments
-  generate_benchmarks.py     # Generates fixed benchmark instances
+  simulated_bifurcation.py   Gset I/O, MaxCut utilities, benchmark runner
+  reference.py               Pure-Python BSB/DSB reference implementations
+  portfolio.py               QUBO formulation for portfolio optimization
+  benchmark_reference.py     Toshiba SBM & arxiv reference data, plotting
+  generate_benchmarks.py     CLI to generate portfolio benchmark instances
+  sweep_portfolio.py         Parameter sweep for portfolio QUBO
 
-benchmarks/portfolio/
-  P4.txt, P8.txt, ...       # Fixed benchmark instances (Gset-style text)
-  P4_sol.txt, P8_sol.txt    # Brute-force optimal solutions for small N
+notebooks/
+  gset_benchmark.ipynb       MaxCut benchmark + comparison
+  portfolio.ipynb            Portfolio optimization demo (Python reference)
+  portfolio_rust.ipynb       Rust solver tiers on portfolio QUBO
 
-Gset_num/                    # Max-Cut benchmark graphs
-
-tests/
-  test_portfolio.py          # 29 tests: QUBO, Ising, solver, benchmarks
+Gset_num/                    Gset MaxCut benchmark graphs (72 instances)
+benchmarks/                  Portfolio benchmark instances
+tests/                       Test suite
 ```
 
-## Usage
+## References
 
-```bash
-# Install dependencies
-uv sync
-
-# Run portfolio optimization on synthetic data
-uv run python -m bifurcation_algos.run_portfolio
-
-# Generate benchmark data
-uv run python -m bifurcation_algos.generate_benchmarks
-
-# Run tests
-uv run pytest tests/test_portfolio.py -v
-```
-
-## Benchmark data format
-
-Portfolio instances use a Gset-style text format:
-
-```
-N  Ns  M              # N stocks, Ns to select, M sigma entries
-c1  c2  c3            # penalty weights
-1  delta_p_1          # 1-indexed stock deviations
-2  delta_p_2
-...
-i  j  sigma_ij        # 1-indexed upper triangle of correlation matrix
-...
-```
+- Goto et al. "Combinatorial optimization by simulating adiabatic bifurcations
+  in nonlinear Hamiltonian systems" (Science Advances, 2019)
+- Tatsumura et al. "Real-time Trading System based on Selections of Potentially
+  Profitable, Uncorrelated, and Balanced Stocks by NP-hard Combinatorial
+  Optimization" (2023) — portfolio QUBO formulation
+- Toshiba SBM FPGA results ([Medium article](https://medium.com/toshiba-sbm/benchmarking-the-max-cut-problem-on-the-simulated-bifurcation-machine-e26e1127c0b0))
+- arXiv 2507.22117 — Digital Annealer / QIS3 comparison on Gset
+- arXiv 2510.21105 — G63 best-known record (27,047)

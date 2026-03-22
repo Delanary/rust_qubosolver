@@ -1,7 +1,7 @@
 [project]
 name = "bifurcation_algos"
 version = "0.1.0"
-description = "Add a project description"
+description = "Simulated Bifurcation (BSB/DSB) solver in Rust+Python for MaxCut and combinatorial optimization"
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = [
@@ -12,10 +12,6 @@ dependencies = [
     "ipywidgets>=8.0.0",
     "pandas>=2.3.3",
 ]
-
-[project.scripts]
-run-sb = "bifurcation_algos.run_sb:main"
-run-portfolio = "bifurcation_algos.run_portfolio:main"
 
 [build-system]
 requires = ["maturin>=1.0,<2.0"]

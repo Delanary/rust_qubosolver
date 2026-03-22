@@ -5,7 +5,6 @@
 ///   - `matvec_f32_sgemm`: Apple Accelerate cblas_sgemm (Level-3 BLAS, activates AMX)
 ///   - `matvec_f32_simd`:  Row-by-row NEON/AVX2 SIMD dot products (portable fallback)
 
-// ── Kernel selector ──────────────────────────────────────────────────
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MatvecKernel {
@@ -14,7 +13,6 @@ pub enum MatvecKernel {
     Simd,   // Hand-rolled NEON/AVX2 dot products
 }
 
-// ── FFI declarations ─────────────────────────────────────────────────
 
 #[cfg(target_os = "macos")]
 mod ffi {
@@ -56,7 +54,6 @@ mod ffi {
     }
 }
 
-// ── Kernel implementations ───────────────────────────────────────────
 
 /// Compute y = A * x via cblas_sgemv (Level-2 BLAS).
 /// On M1: runs on NEON pipelines only (~25 GFLOP/s, flat across N).
