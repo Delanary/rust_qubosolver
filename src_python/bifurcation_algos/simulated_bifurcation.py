@@ -120,24 +120,48 @@ def maxcut_value(J, x):
 # 2b. Best-known MaxCut values for Gset instances (from literature)
 # -----------------------------
 GSET_BEST_KNOWN = {
+    # N=800, random, +1 weight
     "G1": 11624, "G2": 11620, "G3": 11622, "G4": 11646, "G5": 11631,
+    # N=800, random, +1/-1 weight
     "G6": 2178, "G7": 2006, "G8": 2005, "G9": 2054, "G10": 2000,
+    # N=800, toroidal
     "G11": 564, "G12": 556, "G13": 582,
+    # N=800, planar
     "G14": 3064, "G15": 3050, "G16": 3052, "G17": 3047,
+    # N=800, planar, +1/-1
     "G18": 992, "G19": 906, "G20": 941, "G21": 931,
-    "G22": 13359, "G23": 13344, "G24": 13337, "G25": 13340,
-    "G26": 13328, "G27": 3341, "G28": 3298, "G29": 3405,
-    "G30": 3413, "G31": 3310,
+    # N=2000, random, +1
+    "G22": 13359, "G23": 13344, "G24": 13337, "G25": 13340, "G26": 13328,
+    # N=2000, random, +1/-1
+    "G27": 3341, "G28": 3298, "G29": 3405, "G30": 3413, "G31": 3310,
+    # N=2000, toroidal
     "G32": 1410, "G33": 1382, "G34": 1384,
+    # N=2000, planar
     "G35": 7687, "G36": 7680, "G37": 7691, "G38": 7688,
+    # N=2000, planar, +1/-1
     "G39": 2408, "G40": 2400, "G41": 2405, "G42": 2481,
+    # N=1000, random, +1
     "G43": 6660, "G44": 6650, "G45": 6654, "G46": 6649, "G47": 6657,
+    # N=3000, toroidal/planar
     "G48": 6000, "G49": 6000, "G50": 5880,
+    # N=1000, random/toroidal/planar
     "G51": 3848, "G52": 3851, "G53": 3850, "G54": 3852,
+    # N=5000
     "G55": 10299, "G56": 4017, "G57": 3494,
-    "G58": 19293, "G59": 6086, "G60": 14188, "G61": 5796, "G62": 4870,
-    "G63": 27045, "G64": 8751, "G65": 5562, "G66": 6364, "G67": 6950,
-    "G70": 9541, "G72": 7006,
+    "G58": 19293, "G59": 6086,
+    # N=7000
+    "G60": 14188, "G61": 5796, "G62": 4870,
+    "G63": 27047, "G64": 8751,
+    # N=8000
+    "G65": 5562,
+    # N=9000
+    "G66": 6364,
+    # N=10000
+    "G67": 6950, "G70": 9591, "G72": 7008,
+    # N=14000
+    "G77": 9940,
+    # N=20000
+    "G81": 14060,
 }
 
 
@@ -148,13 +172,15 @@ def gset_benchmark(
     gset_dir,
     instances=None,
     *,
-    variant="BSB",
+    variant="DSB",
     steps=0,
     loops=0,
     timeout=10.0,
     target=None,
-    seeds_per_loop=16,
+    seeds_per_loop=6,
+    loop_time=None,
     dt=0.5,
+    local_search=10,
     verbose=True,
 ):
     """
@@ -170,7 +196,9 @@ def gset_benchmark(
     timeout : wall-clock seconds per instance
     target : dict {name: best_known_cut}; None = use GSET_BEST_KNOWN
     seeds_per_loop : number of random seeds per solver call
+    loop_time : target wall-clock seconds per loop; None = timeout/2 (deep runs)
     dt : integration timestep
+    local_search : max passes of greedy 1-opt after each SB solve; 0 = disabled
     verbose : print progress table
 
     Returns
@@ -185,7 +213,8 @@ def gset_benchmark(
         target = GSET_BEST_KNOWN
 
     if instances is None:
-        paths = sorted(gset_dir.glob("G*.txt"))
+        paths = sorted(gset_dir.glob("G*.txt"),
+                       key=lambda p: int(p.stem[1:]))
     else:
         paths = [gset_dir / f"{name}.txt" for name in instances]
 
@@ -193,8 +222,9 @@ def gset_benchmark(
 
     if verbose:
         print(f"{'instance':>8s}  {'node':>6s}  {'edge':>6s}  {'weight':>8s}  "
-              f"{'target':>7s}  {'time[s]':>8s}  {'result':>7s}  {'diff':>5s}")
-        print("-" * 65)
+              f"{'target':>7s}  {'time[s]':>8s}  {'result':>7s}  {'diff':>5s}  "
+              f"{'best':>7s}")
+        print("-" * 75)
 
     for inst_path in paths:
         name = inst_path.stem
@@ -226,41 +256,39 @@ def gset_benchmark(
 
         inst_target = target.get(name, None)
 
-        # Auto-calibrate steps: run 1000-iter probe, target ~0.2s per call
+        # Auto-calibrate steps: run a probe with actual seeds_per_loop to
+        # measure real per-loop wall-clock (accounts for rayon parallelism).
+        # loop_time controls how long each batch of seeds runs:
+        #   None (default) = timeout/2 — just 2 restarts, maximum depth per seed
+        #   0.5  = short loops, many restarts (more breadth)
+        #   5.0  = long loops, few restarts (more depth)
         effective_steps = steps
-        t_cal = None
         if effective_steps == 0:
+            cal_seeds = np.arange(seeds_per_loop, dtype=np.uint64)
             t0 = time.perf_counter()
             sb_solve_sparse(
                 indptr_i, indices_i, data_i, h_i, n,
                 variant=variant, n_iter=1000, dt=dt,
-                seeds=np.arange(1, dtype=np.uint64), xi=xi,
+                seeds=cal_seeds, xi=xi,
             )
-            t_cal = time.perf_counter() - t0
-            effective_steps = max(1000, int(1000 * 0.2 / max(t_cal, 1e-6)))
-            effective_steps = min(effective_steps, 500_000)
+            t_loop_probe = time.perf_counter() - t0
+            target_loop = loop_time if loop_time is not None else timeout / 2
+            target_loop = min(target_loop, timeout)
+            effective_steps = max(1000, int(1000 * target_loop / max(t_loop_probe, 1e-6)))
+            effective_steps = min(effective_steps, 5_000_000)
 
-        # Auto-compute loops: fill the timeout budget
-        effective_loops = loops
-        if effective_loops == 0:
-            if t_cal is None:
-                t0 = time.perf_counter()
-                sb_solve_sparse(
-                    indptr_i, indices_i, data_i, h_i, n,
-                    variant=variant, n_iter=1000, dt=dt,
-                    seeds=np.arange(1, dtype=np.uint64), xi=xi,
-                )
-                t_cal = time.perf_counter() - t0
-            est_call = effective_steps * t_cal / 1000 * seeds_per_loop
-            effective_loops = max(1, int(timeout / max(est_call, 0.01)) + 1)
-            effective_loops = min(effective_loops, 10000)
-
-        # Main benchmark loop
+        # Main benchmark loop — run until timeout
         t_start = time.perf_counter()
         best_cut = 0
         seed_offset = 0
+        max_loops = loops if loops > 0 else 100_000
+        all_cuts = []  # track every seed's cut value
 
-        for loop_idx in range(effective_loops):
+        for loop_idx in range(max_loops):
+            elapsed = time.perf_counter() - t_start
+            if loop_idx > 0 and elapsed >= timeout:
+                break
+
             seeds = np.arange(
                 seed_offset, seed_offset + seeds_per_loop, dtype=np.uint64
             )
@@ -268,25 +296,22 @@ def gset_benchmark(
             spins, _ = sb_solve_sparse(
                 indptr_i, indices_i, data_i, h_i, n,
                 variant=variant, n_iter=effective_steps, dt=dt,
-                seeds=seeds, xi=xi,
+                seeds=seeds, xi=xi, local_search=local_search,
             )
 
             for i in range(seeds_per_loop):
-                cut = maxcut_value(J, spins[i].reshape(-1, 1))
-                best_cut = max(best_cut, int(cut))
-
-            elapsed = time.perf_counter() - t_start
+                cut = round(maxcut_value(J, spins[i].reshape(-1, 1)))
+                all_cuts.append(cut)
+                best_cut = max(best_cut, cut)
 
             if inst_target is not None and best_cut >= inst_target:
-                break
-
-            if elapsed >= timeout:
                 break
 
             seed_offset += seeds_per_loop
 
         elapsed = time.perf_counter() - t_start
         diff = (inst_target - best_cut) if inst_target is not None else None
+        n_best = sum(1 for c in all_cuts if c == best_cut)
 
         result = {
             "instance": name,
@@ -297,6 +322,9 @@ def gset_benchmark(
             "time_sec": elapsed,
             "result": best_cut,
             "diff": diff,
+            "seeds_total": len(all_cuts),
+            "seeds_at_best": n_best,
+            "all_cuts": all_cuts,
         }
         results.append(result)
 
@@ -304,7 +332,8 @@ def gset_benchmark(
             diff_str = str(diff) if diff is not None else "?"
             tgt_str = str(inst_target) if inst_target is not None else "?"
             print(f"{name:>8s}  {n:>6d}  {n_edges:>6d}  {weight_type:>8s}  "
-                  f"{tgt_str:>7s}  {elapsed:>8.2f}  {best_cut:>7d}  {diff_str:>5s}")
+                  f"{tgt_str:>7s}  {elapsed:>8.2f}  {best_cut:>7d}  {diff_str:>5s}  "
+                  f"{n_best:>3d}/{len(all_cuts):<3d}")
 
     return results
 

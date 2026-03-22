@@ -520,6 +520,69 @@ impl<'a> SBSolverSparse<'a, f32> {
     }
 }
 
+// ── 1-opt local search for MaxCut ────────────────────────────────────
+//
+// After SB converges, greedy 1-opt flips individual spins when it
+// improves the cut. Gain from flipping spin i:
+//   gain_i = -s_i * (J·s)_i
+// If gain_i > 0, flip s_i and incrementally update J·s for neighbors.
+// Cost per pass: O(N + nnz). Typically converges in 2-5 passes.
+
+/// Greedy 1-opt local search for MaxCut on a sparse graph (CSR format).
+/// Improves `spins` in-place. Returns the total number of flips made.
+pub fn local_search_1opt_sparse(
+    csr: &crate::sparse::CsrMatrix<f32>,
+    spins: &mut [f32],
+    max_passes: usize,
+) -> usize {
+    let n = spins.len();
+
+    // Ensure all spins are ±1 (signum may produce 0 for x ≈ 0)
+    for i in 0..n {
+        if spins[i] >= 0.0 {
+            spins[i] = 1.0;
+        } else {
+            spins[i] = -1.0;
+        }
+    }
+
+    // Compute initial Js = J * spins
+    let mut js = vec![0.0f32; n];
+    csr.spmv_best(spins, &mut js);
+
+    let mut total_flips = 0;
+
+    for _pass in 0..max_passes {
+        let mut flips = 0;
+
+        for i in 0..n {
+            let gain = -spins[i] * js[i];
+            if gain > 0.0 {
+                let old_spin = spins[i];
+                spins[i] = -old_spin;
+
+                // Incrementally update Js for all neighbors of i.
+                // Since J is symmetric, J[j,i] = J[i,j] = csr.values[k].
+                let start = csr.row_ptr[i] as usize;
+                let end = csr.row_ptr[i + 1] as usize;
+                for k in start..end {
+                    let j = csr.col_idx[k] as usize;
+                    js[j] += csr.values[k] * (-2.0 * old_spin);
+                }
+
+                flips += 1;
+            }
+        }
+
+        total_flips += flips;
+        if flips == 0 {
+            break;
+        }
+    }
+
+    total_flips
+}
+
 // Also add NEON solve for SBSolverRef<f32> (dense + NEON update)
 #[cfg(target_arch = "aarch64")]
 impl<'a> SBSolverRef<'a, f32> {

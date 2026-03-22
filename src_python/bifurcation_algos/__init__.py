@@ -34,6 +34,13 @@ _portfolio_exports = [
     "write_portfolio_solution",
 ]
 
+from .benchmark_reference import (
+    TOSHIBA_SBM,
+    ARXIV_2507,
+    compare_results,
+    print_comparison,
+)
+
 _sb_exports = [
     "BSB",
     "DSB",
@@ -43,6 +50,10 @@ _sb_exports = [
     "GSET_BEST_KNOWN",
     "gset_benchmark",
     "print_gset_results",
+    "TOSHIBA_SBM",
+    "ARXIV_2507",
+    "compare_results",
+    "print_comparison",
 ]
 
 # Import Rust core module if available

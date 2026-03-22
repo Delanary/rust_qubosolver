@@ -25,24 +25,39 @@ use rayon::prelude::*;
 mod pcore_pool {
     use std::sync::OnceLock;
 
-    // M1 Pro has 6 P-cores (M1 Max also 6, M1 Ultra 16, M2 Pro 6/8)
-    // Conservative default: 6 threads. Can be overridden at init.
-    const DEFAULT_PCORE_COUNT: usize = 6;
-
     static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
 
     extern "C" {
         fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+        fn sysctlbyname(
+            name: *const u8, oldp: *mut std::ffi::c_void,
+            oldlenp: *mut usize, newp: *const std::ffi::c_void, newlen: usize,
+        ) -> i32;
     }
 
     // QOS_CLASS_USER_INTERACTIVE = 0x21 (highest, maps to P-cores)
     const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
 
+    /// Auto-detect P-core count via sysctl hw.perflevel0.logicalcpu.
+    fn detect_pcore_count() -> usize {
+        let name = b"hw.perflevel0.logicalcpu\0";
+        let mut val: i32 = 0;
+        let mut len = std::mem::size_of::<i32>();
+        let ret = unsafe {
+            sysctlbyname(
+                name.as_ptr(), &mut val as *mut i32 as *mut _,
+                &mut len, std::ptr::null(), 0,
+            )
+        };
+        if ret == 0 && val > 0 { val as usize } else { 6 }
+    }
+
     /// Get or initialize the P-core thread pool.
     pub fn get_pool() -> &'static rayon::ThreadPool {
         POOL.get_or_init(|| {
+            let n_pcores = detect_pcore_count();
             rayon::ThreadPoolBuilder::new()
-                .num_threads(DEFAULT_PCORE_COUNT)
+                .num_threads(n_pcores)
                 .start_handler(|_thread_idx| {
                     unsafe {
                         pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
@@ -212,7 +227,7 @@ fn sb_solve_shared(
 
 #[cfg(feature = "python")]
 #[pyfunction]
-#[pyo3(signature = (indptr, indices, data, h, n, variant, n_iter, dt, seeds, delta=1.0, xi=None))]
+#[pyo3(signature = (indptr, indices, data, h, n, variant, n_iter, dt, seeds, delta=1.0, xi=None, local_search=0))]
 fn sb_solve_sparse(
     py: Python<'_>,
     indptr: PyReadonlyArray1<i32>,
@@ -226,6 +241,7 @@ fn sb_solve_sparse(
     seeds: PyReadonlyArray1<u64>,
     delta: f64,
     xi: Option<f64>,
+    local_search: usize,
 ) -> PyResult<(Py<PyArray2<f32>>, Py<PyArray2<f32>>)> {
     let h_slice = h.as_slice()?;
     let seeds_slice = seeds.as_slice()?;
@@ -242,10 +258,10 @@ fn sb_solve_sparse(
 
     let csr = sparse::CsrMatrix::from_raw(n, n, row_ptr, col_idx, values);
 
-    // Compute xi from data if not provided
+    // When xi is provided, skip the expensive N×N dense allocation.
+    // SBState::new only accesses j_f64 inside unwrap_or_else (when xi is None).
     let j_f64_for_xi: Vec<f64> = if xi.is_some() {
-        // xi provided, just need a dummy for SBState (xi won't be recomputed)
-        vec![0.0; n * n]
+        Vec::new()
     } else {
         // Build flat dense J from CSR for xi computation
         let mut j_flat = vec![0.0f64; n * n];
@@ -273,7 +289,12 @@ fn sb_solve_sparse(
                 let result = solver.solve_with_neon_update();
                 #[cfg(not(target_arch = "aarch64"))]
                 let result = solver.solve();
-                (result.spins, result.x_final)
+
+                let mut spins = result.spins;
+                if local_search > 0 {
+                    sb_solver::local_search_1opt_sparse(&csr, &mut spins, local_search);
+                }
+                (spins, result.x_final)
             }).collect()
         })
     });
@@ -450,9 +471,9 @@ fn sb_microbench_sparse(
     let values: Vec<f32> = data_slice.iter().map(|&v| v as f32).collect();
     let csr = sparse::CsrMatrix::from_raw(n, n, row_ptr, col_idx, values);
 
-    // Build flat J for xi computation
+    // When xi is provided, skip the expensive N×N dense allocation.
     let j_f64_for_xi: Vec<f64> = if xi.is_some() {
-        vec![0.0; n * n]
+        Vec::new()
     } else {
         let mut j_flat = vec![0.0f64; n * n];
         for i in 0..n {
